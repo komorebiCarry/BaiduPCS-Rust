@@ -674,6 +674,8 @@ const showFilePicker = ref(false)
 
 // 批量选择状态
 const selectedFiles = ref<FileItem[]>([])
+// 已选 fs_id 集合：供表格行 class / 移动端卡片逐行判断选中，避免每行线性扫描 selectedFiles
+const selectedFsIds = computed(() => new Set(selectedFiles.value.map((f) => f.fs_id)))
 const showDownloadPicker = ref(false)
 const batchDownloading = ref(false)
 const batchDeleting = ref(false)
@@ -914,7 +916,7 @@ function getRowClassName({row}: { row: FileItem }) {
   const classes: string[] = []
   if (row.isdir === 1) classes.push('directory-row')
   if (locatedPath.value !== null && row.path === locatedPath.value) classes.push('row-located')
-  if (selectedFiles.value.some((f) => f.fs_id === row.fs_id)) classes.push('is-selected')
+  if (selectedFsIds.value.has(row.fs_id)) classes.push('is-selected')
   return classes.join(' ')
 }
 
@@ -1232,7 +1234,7 @@ function handleSelectionChange(selection: FileItem[]) {
 }
 
 function isFileSelected(item: FileItem): boolean {
-  return selectedFiles.value.some((f) => f.fs_id === item.fs_id)
+  return selectedFsIds.value.has(item.fs_id)
 }
 
 function toggleMobileSelect(item: FileItem) {
@@ -2241,7 +2243,7 @@ function openContextMenu(x: number, y: number, targets: FileItem[]) {
 /** PC 表格行右键：与百度网盘网页版一致，右键已选中的行作用于整个选区，否则改为只选中该行 */
 function handleRowContextMenu(row: FileItem, _column: unknown, event: MouseEvent) {
   event.preventDefault()
-  const inSelection = selectedFiles.value.some((f) => f.fs_id === row.fs_id)
+  const inSelection = selectedFsIds.value.has(row.fs_id)
   if (!inSelection) {
     fileTableRef.value?.clearSelection()
     fileTableRef.value?.toggleRowSelection(row, true)
