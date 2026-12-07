@@ -314,15 +314,13 @@
               <span class="stat-label">速度:</span>
               <span class="stat-value speed">{{ formatSpeed(item.speed || 0) }}</span>
             </div>
-            <div class="stat-item" v-if="item.status === 'downloading' && item.type === 'file'">
+            <div class="stat-item" v-if="item.status === 'downloading'">
               <span class="stat-label">剩余时间:</span>
-              <span class="stat-value">{{
-                  formatETA(calculateETA({
-                    total_size: item.total_size || 0,
-                    downloaded_size: item.downloaded_size || 0,
-                    speed: item.speed || 0
-                  } as any))
-                }}</span>
+              <span class="stat-value">{{ formatETA(itemETA(item)) }}</span>
+            </div>
+            <div class="stat-item" v-if="item.status === 'completed' && item.completed_at">
+              <span class="stat-label">完成时间:</span>
+              <span class="stat-value">{{ formatTimestamp(item.completed_at) }}</span>
             </div>
             <div class="stat-item" v-if="item.error">
               <span class="stat-label error">错误:</span>
@@ -504,6 +502,7 @@ import {
   batchPauseDownloads,
   batchResumeDownloads,
   calculateETA,
+  calculateFolderETA,
   formatFileSize,
   formatSpeed,
   formatETA,
@@ -535,6 +534,7 @@ import {
   Check,
   MoreFilled,
 } from '@element-plus/icons-vue'
+import {formatTimestamp} from '@/api/utils'
 import {useRouter, useRoute} from 'vue-router'
 import {getOpenFolderCapability, openLocalFolder} from '@/api/system'
 import {useIsMobile} from '@/utils/responsive'
@@ -689,6 +689,22 @@ function sortName(item: DownloadItemFromBackend): string {
     return (item.name || getFilename(item.remote_root || item.local_root || '')).toLowerCase()
   }
   return getDisplayFilename(item).toLowerCase()
+}
+
+// 剩余时间（秒），null 表示无法估算
+function itemETA(item: DownloadItemFromBackend): number | null {
+  const sizes = {
+    total_size: item.total_size || 0,
+    downloaded_size: item.downloaded_size || 0,
+  }
+  if (item.type === 'folder') {
+    return calculateFolderETA({
+      ...sizes,
+      skipped_size: item.skipped_size,
+      scan_completed: item.scan_completed,
+    }, item.speed || 0)
+  }
+  return calculateETA({...sizes, speed: item.speed || 0} as DownloadTask)
 }
 
 // 提取用于排序的进度（0-1）
@@ -1605,6 +1621,8 @@ function handleDownloadEvent(event: DownloadEvent) {
       const finalSize = event.downloaded_size ?? event.total_size
       if (index !== -1) {
         downloadItems.value[index].status = 'completed'
+        // WS 事件是毫秒，REST 列表是秒，统一按秒存
+        downloadItems.value[index].completed_at = Math.floor(event.completed_at / 1000)
         downloadItems.value[index].downloaded_size = finalSize ?? downloadItems.value[index].total_size
         downloadItems.value[index].speed = 0
         // 🔥 如果是加密文件，完成时解密进度也应该是 100%
@@ -1812,6 +1830,7 @@ function handleFolderEvent(event: FolderEvent) {
       if (index !== -1) {
         downloadItems.value[index].total_files = event.total_files
         downloadItems.value[index].total_size = event.total_size
+        downloadItems.value[index].scan_completed = true
         downloadItems.value[index].status = 'downloading'
         mainListWsTime.set(folderId, Date.now())
       }
@@ -1822,6 +1841,8 @@ function handleFolderEvent(event: FolderEvent) {
     case 'completed':
       if (index !== -1) {
         downloadItems.value[index].status = 'completed'
+        // WS 事件是毫秒，REST 列表是秒，统一按秒存
+        downloadItems.value[index].completed_at = Math.floor(event.completed_at / 1000)
         downloadItems.value[index].speed = 0
         // 🔥 文件夹完成 = 所有子任务都成功，将 completed_files 推到终值
         // 防止乐观 +1 被跳过时头部统计少 1

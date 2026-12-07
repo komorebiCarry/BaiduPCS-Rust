@@ -430,12 +430,22 @@ export function calculateFolderSpeed(tasks: DownloadTask[]): number {
 }
 
 /**
- * 计算文件夹ETA
+ * 计算文件夹剩余时间（秒）
+ *
+ * - 跳过的文件不产生下载字节，但已计入 total_size，算剩余量时要扣掉
+ * - 扫描未完成时 total_size 还在增长，估算会偏小 → 返回 null（"计算中"）
  */
-export function calculateFolderETA(folder: FolderDownload, speed: number): number | null {
-  if (speed <= 0) return null
-  const remaining = folder.total_size - folder.downloaded_size
-  return Math.ceil(remaining / speed)
+export function calculateFolderETA(
+    folder: Pick<FolderDownload, 'total_size' | 'downloaded_size'> &
+        Partial<Pick<FolderDownload, 'skipped_size' | 'scan_completed'>>,
+    speed: number
+): number | null {
+  if (folder.scan_completed === false) return null
+  return calculateETA({
+    total_size: folder.total_size,
+    downloaded_size: folder.downloaded_size + (folder.skipped_size ?? 0),
+    speed,
+  } as DownloadTask)
 }
 
 /**
