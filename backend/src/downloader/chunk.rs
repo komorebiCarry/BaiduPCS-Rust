@@ -2,7 +2,7 @@ use crate::auth::Uid;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use reqwest::Client;
-use std::{ops::Range, path::Path};
+use std::{ops::Range, path::Path, sync::Arc};
 use tokio::{
     fs::File,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -677,9 +677,154 @@ impl ChunkManager {
     }
 }
 
+/// 任务内各下载线程的实时进度（线程级停滞检测用）
+///
+/// 一个正在下载的分片 = 一个下载线程。`Chunk::bytes_downloaded` 只在一次下载尝试
+/// 结束时才更新，看不出线程是否还在出数据；这里由进度回调实时累加，
+/// 检测循环定期取快照、按差值算出每个线程这段时间的速度。
+///
+/// 每次登记都分配新的会话号：同一分片在一个观测窗口内退出又被重新调度时，
+/// 新会话的累计字节从 0 开始，不能和旧会话的累计值相减（否则会饱和成 0，误判为停滞）。
+#[derive(Debug, Default)]
+pub struct ChunkProgressTracker {
+    /// chunk_index -> (会话号, 本次下载（含链接级重试）以来累计收到的字节数)
+    live: std::sync::Mutex<ThreadProgressSnapshot>,
+    next_session: std::sync::atomic::AtomicU64,
+}
+
+/// 线程进度快照：chunk_index -> (会话号, 累计字节)
+pub type ThreadProgressSnapshot = std::collections::HashMap<usize, (u64, u64)>;
+
+impl ChunkProgressTracker {
+    fn lock_live(&self) -> std::sync::MutexGuard<'_, ThreadProgressSnapshot> {
+        // 表里只有统计数据，中毒时继续使用即可（Drop 中也会调用，不能再 panic）
+        self.live.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 分片开始下载时登记，返回的守卫在 drop 时注销（覆盖成功 / 失败 / 取消所有路径）
+    pub fn track(self: &Arc<Self>, chunk_index: usize) -> ChunkProgressGuard {
+        let session = self
+            .next_session
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lock_live().insert(chunk_index, (session, 0));
+        ChunkProgressGuard {
+            tracker: Arc::clone(self),
+            chunk_index,
+            session,
+        }
+    }
+
+    pub fn add(&self, chunk_index: usize, bytes: u64) {
+        if let Some((_, total)) = self.lock_live().get_mut(&chunk_index) {
+            *total = total.saturating_add(bytes);
+        }
+    }
+
+    /// 当前真正在下载的线程数（已拿到预算许可、进入下载/重试循环的分片）
+    pub fn active_threads(&self) -> usize {
+        self.lock_live().len()
+    }
+
+    /// 当前所有下载中分片的累计字节快照
+    pub fn snapshot(&self) -> ThreadProgressSnapshot {
+        self.lock_live().clone()
+    }
+}
+
+/// `ChunkProgressTracker::track` 返回的登记守卫
+pub struct ChunkProgressGuard {
+    tracker: Arc<ChunkProgressTracker>,
+    chunk_index: usize,
+    session: u64,
+}
+
+impl Drop for ChunkProgressGuard {
+    fn drop(&mut self) {
+        let mut live = self.tracker.lock_live();
+        // 只注销自己这次会话，不误删同一分片已重新登记的新会话
+        if live.get(&self.chunk_index).map(|(s, _)| *s) == Some(self.session) {
+            live.remove(&self.chunk_index);
+        }
+    }
+}
+
+/// 根据前后两次快照计算各线程速度（字节/秒）
+///
+/// 只统计两次快照中属于同一次下载会话的分片；期间结束、新开始或重新调度的分片
+/// 没有完整的观测窗口，跳过。
+pub fn thread_speeds_between(
+    previous: &ThreadProgressSnapshot,
+    current: &ThreadProgressSnapshot,
+    elapsed: std::time::Duration,
+) -> Vec<u64> {
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 {
+        return Vec::new();
+    }
+    current
+        .iter()
+        .filter_map(|(index, &(session, bytes))| {
+            let &(before_session, before) = previous.get(index)?;
+            (before_session == session).then(|| (bytes.saturating_sub(before) as f64 / secs) as u64)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_progress_tracker_reports_per_thread_speed() {
+        let tracker = Arc::new(ChunkProgressTracker::default());
+        let stalled = tracker.track(0);
+        let active = tracker.track(1);
+        let before = tracker.snapshot();
+
+        tracker.add(1, 10 * 1024);
+        let finished = tracker.track(2); // 窗口内才开始的分片不参与本轮统计
+        drop(finished);
+        let after = tracker.snapshot();
+
+        let mut speeds = thread_speeds_between(&before, &after, std::time::Duration::from_secs(2));
+        speeds.sort_unstable();
+        assert_eq!(speeds, vec![0, 5 * 1024]);
+
+        drop(stalled);
+        drop(active);
+        assert!(tracker.snapshot().is_empty());
+        // 已注销的分片再收到进度不会被重新登记
+        tracker.add(1, 1);
+        assert!(tracker.snapshot().is_empty());
+    }
+
+    #[test]
+    fn chunk_progress_tracker_ignores_rescheduled_chunk_within_window() {
+        let tracker = Arc::new(ChunkProgressTracker::default());
+        let first = tracker.track(0);
+        tracker.add(0, 100 * 1024);
+        let before = tracker.snapshot();
+
+        // 窗口内失败退出、又被重新调度：新会话只收到少量字节
+        drop(first);
+        let second = tracker.track(0);
+        tracker.add(0, 1024);
+        let after = tracker.snapshot();
+
+        // 不同会话不参与统计，不能算成 0 速
+        assert!(
+            thread_speeds_between(&before, &after, std::time::Duration::from_secs(5)).is_empty()
+        );
+
+        // 旧守卫晚于新登记 drop 时，不能误删新会话
+        let stale = tracker.track(1);
+        let fresh = tracker.track(1);
+        drop(stale);
+        assert_eq!(tracker.snapshot().len(), 2);
+        drop(fresh);
+        drop(second);
+        assert!(tracker.snapshot().is_empty());
+    }
 
     #[test]
     fn test_chunk_creation() {

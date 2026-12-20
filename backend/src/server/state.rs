@@ -735,10 +735,12 @@ impl AppState {
             // 1. 预热数据不存在
             // 2. 或者预热数据已过期（超过24小时）
             //
-            let need_warmup = if user_auth.panpsc.is_none()
-                || user_auth.csrf_token.is_none()
-                || user_auth.bdstoken.is_none()
-            {
+            // 无 PTOKEN 的账号只能走快捷路径，只拿得到 bdstoken（PANPSC / csrfToken
+            // 取决于用户粘贴的 Cookie），所以只按 bdstoken 判断，否则每次重启都会重新预热
+            let warmup_complete = user_auth.bdstoken.is_some()
+                && (user_auth.ptoken.is_none()
+                    || (user_auth.panpsc.is_some() && user_auth.csrf_token.is_some()));
+            let need_warmup = if !warmup_complete {
                 info!("服务启动检测到会话未预热,开始预热...");
                 true
             } else if let Some(last_warmup) = user_auth.last_warmup_at {
@@ -2254,9 +2256,10 @@ impl AppState {
     ///
     /// # 返回值
     /// - `Ok(true)` - 预热拿到了 bdstoken，Web 会话可用
-    /// - `Ok(false)` - 预热被跳过或未拿到 bdstoken（如缺 PTOKEN 走 PANPSC 快捷路径失败），
+    /// - `Ok(false)` - 完整预热执行完但未拿到 bdstoken，
     ///   Web 写接口（删除/建目录等）大概率仍会失败
-    /// - `Err(e)` - 预热执行失败（网络错误 / BDUSS 失效等）
+    /// - `Err(e)` - 预热执行失败（网络错误 / BDUSS 失效 / 缺 PTOKEN 且快捷路径未拿到 bdstoken 等），
+    ///   此时不改动已保存的预热数据
     pub async fn warmup_uid(&self, uid: crate::auth::Uid) -> anyhow::Result<bool> {
         let client = match self.client_pool.read().await.get_client(uid) {
             Some(c) => (*c).clone(),
@@ -2353,10 +2356,11 @@ impl AppState {
             }
         };
 
-        // 不把 csrfToken 作为硬条件：缺 PTOKEN 的账号走 PANPSC 快捷路径预热，
+        // 不把 csrfToken 作为硬条件：缺 PTOKEN 的账号走快捷路径预热，
         // 永远拿不到 csrfToken，若要求它会导致每次切换都重复体检；
+        // PANPSC 同理只对有 PTOKEN（走完整预热）的账号要求。
         // 而 -6 相关链路只依赖 bdstoken + 会话 cookie。
-        let fresh = user_auth.panpsc.is_some()
+        let fresh = (user_auth.ptoken.is_none() || user_auth.panpsc.is_some())
             && user_auth.bdstoken.is_some()
             && user_auth
                 .last_warmup_at
@@ -2391,6 +2395,12 @@ impl AppState {
             Ok(true) => Ok(()),
             Ok(false) => anyhow::bail!(
                 "该账号 Web 会话已过期且无法自动预热（可能缺少 PTOKEN）。无需切换，直接通过“添加账号”重新扫码/导入完整 Cookie 即可覆盖登录"
+            ),
+            // 无 PTOKEN 的账号预热失败时 warmup_uid 返回 Err（不再是 Ok(false)），
+            // 多半不是网络问题，给出重新导入的指引，避免用户反复重试
+            Err(e) if user_auth.ptoken.is_none() => anyhow::bail!(
+                "该账号 Web 会话已过期且无法自动预热（缺少 PTOKEN，{}）。无需切换，直接通过“添加账号”扫码或导入从 passport.baidu.com 复制的完整 Cookie 即可覆盖登录",
+                e
             ),
             Err(e) => anyhow::bail!(
                 "该账号会话预热失败（{}）。请检查网络后重试；若持续失败，无需切换，直接通过“添加账号”重新登录即可覆盖该账号",

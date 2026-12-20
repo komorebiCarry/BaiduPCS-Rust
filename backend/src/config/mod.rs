@@ -761,8 +761,8 @@ pub struct DownloadConfig {
 ///
 /// 用于配置三层检测机制的参数：
 /// 1. 定时刷新：每隔固定时间强制刷新CDN链接
-/// 2. 速度异常检测：检测全局速度异常下降时触发刷新
-/// 3. 线程停滞检测：检测大面积线程停滞时触发刷新
+/// 2. 速度异常检测：检测单个任务的单线程平均速度异常下降时触发刷新
+/// 3. 线程停滞检测：检测单个任务内大面积线程停滞时触发刷新
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CdnRefreshConfig {
     /// 是否启用CDN刷新功能
@@ -797,7 +797,7 @@ pub struct CdnRefreshConfig {
     #[serde(default = "default_stagnation_ratio_percent")]
     pub stagnation_ratio_percent: u64,
 
-    /// 最小检测线程数，少于此数不进行停滞检测，默认3
+    /// 最小检测线程数（单任务内），少于此数时要求全部线程停滞才触发，默认3
     #[serde(default = "default_min_threads_for_detection")]
     pub min_threads_for_detection: usize,
 
@@ -863,7 +863,7 @@ impl CdnRefreshConfig {
             speed_drop_threshold: self.speed_drop_threshold_percent as f64 / 100.0,
             duration_threshold_secs: self.speed_drop_duration_secs,
             check_interval_secs: 5,         // 固定5秒检查一次
-            min_baseline_speed: 100 * 1024, // 最小基线速度 100KB/s
+            min_baseline_speed: 100 * 1024, // 单线程基线低于 100KB/s 时不做下降判定
         }
     }
 

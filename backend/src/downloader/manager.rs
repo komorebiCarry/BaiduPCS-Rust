@@ -1931,7 +1931,7 @@ impl DownloadManager {
     /// 🔥 启动一个任务的 CDN 链接检测循环
     ///
     /// 三条循环共用同一个 `RefreshCoordinator`，保证同一时刻只有一个刷新在跑：
-    /// 1. **速度异常检测** —— 全局速度相对基线大幅下降时换链接；同时订阅并发环境变化，
+    /// 1. **速度异常检测** —— 本任务单线程平均速度相对基线大幅下降时换链接；同时订阅并发环境变化，
     ///    任务数增减时重建基线，任务数减少时主动刷新（把用户手动「暂停再开始」自动化）
     /// 2. **线程停滞检测** —— 大面积线程接近零速时换链接
     /// 3. **定时刷新** —— 每 N 分钟强制换一批链接
@@ -1989,6 +1989,7 @@ impl DownloadManager {
 
         let _speed_anomaly_handle = DownloadEngine::start_speed_anomaly_detection(
             engine.clone(),
+            task_id.to_string(),
             remote_path.clone(),
             total_size,
             url_health.clone(),
@@ -2002,6 +2003,7 @@ impl DownloadManager {
 
         let _stagnation_handle = DownloadEngine::start_stagnation_detection(
             engine.clone(),
+            task_id.to_string(),
             remote_path.clone(),
             total_size,
             url_health.clone(),
@@ -2444,6 +2446,7 @@ impl DownloadManager {
                         task: task_clone.clone(),
                         chunk_manager,
                         speed_calc,
+                        chunk_progress: Arc::default(),
                         client,
                         cookie,
                         referer,
@@ -2988,6 +2991,7 @@ impl DownloadManager {
                         task: task_clone.clone(),
                         chunk_manager,
                         speed_calc,
+                        chunk_progress: Arc::default(),
                         client,
                         cookie,
                         referer,
@@ -8450,6 +8454,7 @@ mod tests {
             speed_calc: Arc::new(Mutex::new(
                 crate::downloader::SpeedCalculator::with_default_window(),
             )),
+            chunk_progress: Arc::default(),
             client: Arc::new(std::sync::RwLock::new(reqwest::Client::new())),
             cookie: String::new(),
             referer: None,

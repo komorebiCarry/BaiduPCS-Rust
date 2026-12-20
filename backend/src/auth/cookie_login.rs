@@ -11,25 +11,24 @@ use tracing::{info, warn};
 
 /// 从原始 Cookie 字符串解析各字段
 ///
-/// 支持格式:
+/// 按 `;` 和换行统一切分，所以以下格式及其混合都能解析:
 /// - `"BDUSS=xxx; PTOKEN=yyy; STOKEN=zzz"`（浏览器标准格式）
 /// - 每行一个 `NAME=VALUE`
 /// - 分号分隔但无空格
+/// - 从请求头整行复制时带上的 `Cookie:` 前缀（不区分大小写）
 pub fn parse_cookie_string(raw: &str) -> HashMap<String, String> {
+    const COOKIE_PREFIX: &str = "cookie:";
     let mut map = HashMap::new();
 
-    let pairs: Vec<&str> = if raw.contains("; ") {
-        raw.split("; ").collect()
-    } else if raw.contains(';') {
-        raw.split(';').collect()
-    } else if raw.contains('\n') {
-        raw.split('\n').collect()
-    } else {
-        vec![raw]
-    };
-
-    for pair in pairs {
-        let pair = pair.trim();
+    for pair in raw.split(|c| c == ';' || c == '\n' || c == '\r') {
+        let mut pair = pair.trim();
+        // Cookie 名不允许包含 ':'，所以每段都尝试去掉 "Cookie:" 前缀是安全的
+        if pair
+            .get(..COOKIE_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(COOKIE_PREFIX))
+        {
+            pair = pair[COOKIE_PREFIX.len()..].trim_start();
+        }
         if let Some((name, value)) = pair.split_once('=') {
             let name = name.trim().to_string();
             // Cookie value 可能含 '='（base64），只取第一个 '=' 前的 name
@@ -56,9 +55,7 @@ impl CookieLoginAuth {
 
     /// 创建新的 Cookie 登录客户端（支持代理配置）
     pub fn new_with_proxy(proxy_config: Option<&ProxyConfig>) -> Result<Self> {
-        let mut builder = Client::builder()
-            .cookie_store(false)
-            .user_agent(USER_AGENT);
+        let mut builder = Client::builder().cookie_store(false).user_agent(USER_AGENT);
 
         if let Some(proxy) = proxy_config {
             builder = proxy.apply_to_builder(builder)?;
@@ -80,7 +77,9 @@ impl CookieLoginAuth {
             .get("BDUSS")
             .cloned()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("Cookie 中缺少必填字段 BDUSS，请确认完整粘贴了 Cookie 字符串"))?;
+            .ok_or_else(|| {
+                anyhow!("Cookie 中缺少必填字段 BDUSS，请确认完整粘贴了 Cookie 字符串")
+            })?;
 
         let ptoken = map.get("PTOKEN").cloned().filter(|s| !s.is_empty());
         if ptoken.is_none() {
@@ -92,7 +91,8 @@ impl CookieLoginAuth {
         let passid = map.get("PASSID").cloned().filter(|s| !s.is_empty());
         // 浏览器已登录状态下 Cookie 中通常携带这些预热令牌，直接复用可跳过重新预热
         let panpsc = map.get("PANPSC").cloned().filter(|s| !s.is_empty());
-        let csrf_token = map.get("csrfToken")
+        let csrf_token = map
+            .get("csrfToken")
             .or_else(|| map.get("csrftoken"))
             .or_else(|| map.get("CSRFTOKEN"))
             .cloned()
@@ -235,6 +235,28 @@ mod tests {
         let map = parse_cookie_string(raw);
         assert_eq!(map.get("BDUSS").map(|s| s.as_str()), Some("abc123"));
         assert_eq!(map.get("PTOKEN").map(|s| s.as_str()), Some("ppp"));
+    }
+
+    #[test]
+    fn test_parse_cookie_string_mixed_separators() {
+        // 混用 "; " 和 ";"、夹带换行时，各字段都不能丢、不能互相污染
+        let raw = "BDUSS=abc==; PANPSC=p1;csrfToken=c1\r\nSTOKEN=sss\nBAIDUID=bbb:FG=1;";
+        let map = parse_cookie_string(raw);
+        assert_eq!(map.get("BDUSS").map(|s| s.as_str()), Some("abc=="));
+        assert_eq!(map.get("PANPSC").map(|s| s.as_str()), Some("p1"));
+        assert_eq!(map.get("csrfToken").map(|s| s.as_str()), Some("c1"));
+        assert_eq!(map.get("STOKEN").map(|s| s.as_str()), Some("sss"));
+        assert_eq!(map.get("BAIDUID").map(|s| s.as_str()), Some("bbb:FG=1"));
+    }
+
+    #[test]
+    fn test_parse_cookie_string_strips_cookie_prefix() {
+        let map = parse_cookie_string("Cookie: BDUSS=abc; PTOKEN=ppp");
+        assert_eq!(map.get("BDUSS").map(|s| s.as_str()), Some("abc"));
+        assert_eq!(map.get("PTOKEN").map(|s| s.as_str()), Some("ppp"));
+
+        let map = parse_cookie_string("cookie:BDUSS=abc");
+        assert_eq!(map.get("BDUSS").map(|s| s.as_str()), Some("abc"));
     }
 
     #[test]

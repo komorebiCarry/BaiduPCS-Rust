@@ -3,9 +3,9 @@
 //! 检测大面积线程停滞（速度接近零）
 //!
 //! 核心机制：
-//! 1. 监控所有活跃任务的速度
-//! 2. 统计速度接近零的任务数量
-//! 3. 当停滞比例超过阈值时，触发链接刷新
+//! 1. 监控单个任务内各下载线程（进行中分片）的速度
+//! 2. 统计速度接近零的线程数量
+//! 3. 当停滞比例超过阈值时，触发链接刷新（线程数少于 min_threads 时要求全部停滞）
 
 use std::time::Instant;
 use tracing::{debug, info};
@@ -17,7 +17,7 @@ pub struct StagnationConfig {
     pub near_zero_threshold_kbps: u64,
     /// 停滞比例阈值 - 超过此比例触发刷新
     pub stagnation_ratio: f64,
-    /// 最小线程数 - 少于此数不检测
+    /// 最小线程数 - 少于此数时不按比例判断，要求全部线程停滞才触发
     pub min_threads: usize,
     /// 启动延迟（秒）- 任务开始后多久开始检测
     pub startup_delay_secs: u64,
@@ -55,8 +55,8 @@ impl ThreadStagnationDetector {
     /// 检查线程停滞
     ///
     /// # 参数
-    /// * `thread_speeds` - 各线程/任务的速度（字节/秒）
-    ///                     从 ChunkScheduler.get_valid_task_speed_values() 获取
+    /// * `thread_speeds` - 本任务各下载线程的速度（字节/秒），
+    ///                     由 ChunkScheduler::get_task_thread_progress() 前后两次快照算出
     ///
     /// # 返回
     /// - `true`: 检测到大面积停滞，需要刷新链接
@@ -67,10 +67,16 @@ impl ThreadStagnationDetector {
             return false;
         }
 
-        // 2. 检查最小线程数
-        if thread_speeds.len() < self.config.min_threads {
+        // 2. 线程数不足 min_threads 时样本太小，按比例判断容易误触发，
+        //    改为要求全部线程都停滞（普通用户单任务往往只有 1 个线程，不能直接跳过检测）
+        if thread_speeds.is_empty() {
             return false;
         }
+        let required_ratio = if thread_speeds.len() < self.config.min_threads {
+            1.0
+        } else {
+            self.config.stagnation_ratio
+        };
 
         // 3. 统计停滞线程
         let threshold_bytes = self.config.near_zero_threshold_kbps * 1024;
@@ -91,7 +97,7 @@ impl ThreadStagnationDetector {
         );
 
         // 5. 判断是否超过阈值
-        if ratio >= self.config.stagnation_ratio {
+        if ratio >= required_ratio {
             info!(
                 "⚠️ 线程大面积停滞: {}/{} 个线程速度 <= {} KB/s (比例: {:.1}%)",
                 stagnant_count,
@@ -175,9 +181,13 @@ mod tests {
         };
         let detector = ThreadStagnationDetector::new(config);
 
-        // 线程数不足，不应触发
-        let few_threads = vec![1_000, 2_000];
-        assert!(!detector.check(&few_threads));
+        // 线程数不足：只要有一个线程还在正常出数据就不触发
+        assert!(!detector.check(&[1_000, 200_000]));
+        // 线程数不足但全部停滞（如普通用户单线程卡死）：仍应触发
+        assert!(detector.check(&[1_000, 2_000]));
+        assert!(detector.check(&[0]));
+        // 没有线程：不触发
+        assert!(!detector.check(&[]));
     }
 
     #[test]

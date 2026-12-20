@@ -63,6 +63,15 @@ pub const POLL_INTERVAL_MS: u64 = 3000;
 /// 请求超时时间（秒）
 pub const REQUEST_TIMEOUT_SEC: u64 = 30;
 
+/// 连接超时时间（秒）
+pub const CONNECT_TIMEOUT_SEC: u64 = 10;
+
+/// 扫码状态长轮询超时（秒，前端状态查询超时需大于 REQUEST_TIMEOUT_SEC + 本值）
+///
+/// `channel/unicast` 无事件时会挂起约 30 秒再返回 `{"errno":1}`，
+/// 必须大于这个挂起时长，否则正常的"无事件"返回也会被当成超时。
+pub const QRCODE_POLL_TIMEOUT_SEC: u64 = 40;
+
 // ==================== Cookie 配置 ====================
 
 /// BDUSS Cookie 名称

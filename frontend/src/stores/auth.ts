@@ -34,6 +34,11 @@ export const useAuthStore = defineStore('auth', () => {
   const qrcode = ref<QRCode | null>(null)
   const isPolling = ref(false)
   const pollingTimer = ref<number | null>(null)
+  // 每次开始/停止轮询自增，用于丢弃已停止的轮询循环里迟到的响应
+  let pollGeneration = 0
+  // 当前轮询循环的中止控制器：停止轮询时中止在途的长轮询请求，
+  // 避免反复刷新二维码 / 切换 Tab 时旧的长连接挂着占满浏览器同域连接池
+  let pollAbortController: AbortController | null = null
 
   // ───────── 多账号字段（新增） ─────────
   /** 全账号摘要 */
@@ -105,6 +110,10 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   // 开始轮询二维码状态
+  //
+  // 后端 /auth/qrcode/status 背后是百度 unicast 长轮询（无事件时挂起约 30 秒），
+  // 所以必须等上一次请求返回后再发下一次，不能用 setInterval 叠加并发请求：
+  // 叠加的请求会在百度侧留下大量已断开的监听连接，一次性的扫码/确认事件容易被推给它们而丢失。
   function startPolling(
       onSuccess: () => void,
       onError: (error: any) => void,
@@ -114,15 +123,22 @@ export const useAuthStore = defineStore('auth', () => {
     if (isPolling.value || !qrcode.value) return
 
     isPolling.value = true
+    const generation = ++pollGeneration
+    const abortController = new AbortController()
+    pollAbortController = abortController
 
     const poll = async () => {
+      pollingTimer.value = null
+      let nextDelay = 1000
       try {
         if (!qrcode.value) {
           stopPolling()
           return
         }
 
-        const status = await getQRCodeStatus(qrcode.value.sign, addMode)
+        const status = await getQRCodeStatus(qrcode.value.sign, addMode, abortController.signal)
+        // 请求期间已停止或换了新二维码：旧结果作废
+        if (generation !== pollGeneration) return
 
         switch (status.status) {
           case 'success':
@@ -138,17 +154,17 @@ export const useAuthStore = defineStore('auth', () => {
               }
             }
             onSuccess()
-            break
+            return
           case 'expired':
             // 二维码过期
             stopPolling()
             onError(new Error('二维码已过期'))
-            break
+            return
           case 'failed':
             // 登录失败
             stopPolling()
             onError(new Error(status.reason || '登录失败'))
-            break
+            return
           case 'scanned':
             // 已扫码，等待确认
             console.log('已扫码，等待确认...')
@@ -160,20 +176,30 @@ export const useAuthStore = defineStore('auth', () => {
             break
         }
       } catch (error) {
+        // 停止轮询时主动中止的请求，不算失败
+        if (generation !== pollGeneration) return
         console.error('轮询失败:', error)
-        // 继续轮询，不停止
+        // 继续轮询，不停止；出错时稍微拉长间隔
+        nextDelay = 3000
+      }
+
+      if (generation === pollGeneration) {
+        pollingTimer.value = window.setTimeout(poll, nextDelay)
       }
     }
 
     // 开始轮询
     poll()
-    pollingTimer.value = window.setInterval(poll, 3000)
   }
 
   // 停止轮询
   function stopPolling() {
+    pollGeneration++
+    // 中止在途请求：后端轮询任务不受影响，终态结果会被缓存，下次轮询可直接取回
+    pollAbortController?.abort()
+    pollAbortController = null
     if (pollingTimer.value) {
-      clearInterval(pollingTimer.value)
+      clearTimeout(pollingTimer.value)
       pollingTimer.value = null
     }
     isPolling.value = false

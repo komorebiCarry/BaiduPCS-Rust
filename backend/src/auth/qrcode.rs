@@ -6,9 +6,13 @@ use crate::common::ProxyConfig;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::Value;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 /// 二维码登录客户端
+///
+/// `Clone` 很廉价（内部都是 Arc），且克隆体共享 cookie 与连接池
+#[derive(Clone)]
 pub struct QRCodeAuth {
     client: Client,
     baiduid: std::sync::Arc<std::sync::Mutex<Option<String>>>, // 存储从 fetch_qrcode_sign 获取的 BAIDUID
@@ -22,17 +26,18 @@ impl QRCodeAuth {
 
     /// 创建新的二维码登录客户端（支持代理配置）
     pub fn new_with_proxy(proxy_config: Option<&ProxyConfig>) -> Result<Self> {
+        // 扫码状态长轮询在 poll_status 中单独用更长的请求级超时覆盖
         let mut builder = Client::builder()
             .cookie_store(true)
-            .user_agent(USER_AGENT);
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SEC))
+            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SEC));
 
         if let Some(proxy) = proxy_config {
             builder = proxy.apply_to_builder(builder)?;
         }
 
-        let client = builder
-            .build()
-            .context("Failed to create HTTP client")?;
+        let client = builder.build().context("Failed to create HTTP client")?;
 
         Ok(Self {
             client,
@@ -51,10 +56,10 @@ impl QRCodeAuth {
         debug!("获取到二维码 sign: {}", sign);
 
         // 步骤2: 构建百度二维码图片API的URL
-        // 使用 lp=mobile 让二维码支持APP扫描
+        // 参数与获取 sign 时保持一致（即百度 getqrcode 返回的 imgurl 所用参数）
         let qrcode_image_url = format!(
-            "{}?sign={}&lp=mobile&qrloginfrom=mobile&tpl={}",
-            API_QRCODE_IMAGE, sign, APP_TEMPLATE
+            "{}?sign={}&lp={}&qrloginfrom={}&tpl={}",
+            API_QRCODE_IMAGE, sign, QR_LOGIN_PLATFORM, QR_LOGIN_FROM, APP_TEMPLATE
         );
         debug!("二维码图片URL: {}", qrcode_image_url);
 
@@ -253,10 +258,16 @@ impl QRCodeAuth {
                 } else {
                     None
                 };
-                user.passid = cookie_pairs.iter().find(|c| c.starts_with("PASSID=")).map(|passid_cookie| passid_cookie
-                    .strip_prefix("PASSID=")
-                    .unwrap_or("")
-                    .to_string());
+                user.passid =
+                    cookie_pairs
+                        .iter()
+                        .find(|c| c.starts_with("PASSID="))
+                        .map(|passid_cookie| {
+                            passid_cookie
+                                .strip_prefix("PASSID=")
+                                .unwrap_or("")
+                                .to_string()
+                        });
                 user.cookies = if !cookie_pairs.is_empty() {
                     Some(cookie_pairs.join("; ")) // 用 "; " 连接 name=value 对
                 } else {
@@ -283,10 +294,16 @@ impl QRCodeAuth {
                 } else {
                     None
                 };
-                user.passid = cookie_pairs.iter().find(|c| c.starts_with("PASSID=")).map(|passid_cookie| passid_cookie
-                    .strip_prefix("PASSID=")
-                    .unwrap_or("")
-                    .to_string());
+                user.passid =
+                    cookie_pairs
+                        .iter()
+                        .find(|c| c.starts_with("PASSID="))
+                        .map(|passid_cookie| {
+                            passid_cookie
+                                .strip_prefix("PASSID=")
+                                .unwrap_or("")
+                                .to_string()
+                        });
                 user.cookies = if !cookie_pairs.is_empty() {
                     Some(cookie_pairs.join("; "))
                 } else {
@@ -301,9 +318,20 @@ impl QRCodeAuth {
     ///
     /// 返回: (sign, imgurl)
     async fn fetch_qrcode_sign(&self) -> Result<(String, String)> {
+        // gid / tt / _ 按百度网页端格式填真实值（gid 为大写 UUID，tt/_ 为毫秒时间戳）
+        let gid = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let timestamp = chrono::Utc::now().timestamp_millis();
         let url = format!(
-            "{}?lp={}&qrloginfrom={}&gid=xxx&callback=tangram_guid_xxx&apiver={}&tt=xxx&tpl={}&_=xxx",
-            API_GET_QRCODE, QR_LOGIN_PLATFORM, QR_LOGIN_FROM, API_VERSION, APP_TEMPLATE
+            "{}?lp={}&qrloginfrom={}&gid={}&callback=tangram_guid_{}&apiver={}&tt={}&tpl={}&_={}",
+            API_GET_QRCODE,
+            QR_LOGIN_PLATFORM,
+            QR_LOGIN_FROM,
+            gid,
+            timestamp,
+            API_VERSION,
+            timestamp,
+            APP_TEMPLATE,
+            timestamp
         );
 
         let resp = self
@@ -435,22 +463,36 @@ impl QRCodeAuth {
             chrono::Utc::now().timestamp_millis()
         );
 
-        let resp = self
+        let resp = match self
             .client
             .get(&url)
+            .timeout(Duration::from_secs(QRCODE_POLL_TIMEOUT_SEC))
             .send()
             .await
-            .context("Failed to poll qrcode status")?;
+        {
+            Ok(resp) => resp,
+            // 长轮询超时只说明这段时间没有事件，按"等待扫码"处理，由前端发起下一轮
+            Err(e) if e.is_timeout() => {
+                debug!("扫码状态长轮询超时，视为等待中: {}", e);
+                return Ok(QRCodeStatus::Waiting);
+            }
+            Err(e) => return Err(e).context("Failed to poll qrcode status"),
+        };
 
         // 打印响应头，查看是否有 Set-Cookie
         if let Some(cookies) = resp.headers().get("set-cookie") {
             info!("响应中的 Set-Cookie: {:?}", cookies);
         }
 
-        let json: Value = resp
-            .json()
-            .await
-            .context("Failed to parse status response")?;
+        let json: Value = match resp.json().await {
+            Ok(json) => json,
+            // 请求级超时同样覆盖读取响应体：响应头到了但响应体挂到超时，同样按"等待中"处理
+            Err(e) if e.is_timeout() => {
+                debug!("扫码状态长轮询读取响应超时，视为等待中: {}", e);
+                return Ok(QRCodeStatus::Waiting);
+            }
+            Err(e) => return Err(e).context("Failed to parse status response"),
+        };
 
         // 打印完整的响应内容，用于调试
         info!(

@@ -179,6 +179,8 @@ pub struct TaskScheduleInfo {
     pub chunk_manager: Arc<Mutex<ChunkManager>>,
     /// 速度计算器
     pub speed_calc: Arc<Mutex<SpeedCalculator>>,
+    /// 各下载线程（进行中分片）的实时进度，供线程级停滞检测使用
+    pub chunk_progress: Arc<crate::downloader::ChunkProgressTracker>,
 
     // 下载所需的配置
     /// HTTP 客户端（共享引用，代理热更新时自动生效）
@@ -302,6 +304,12 @@ pub struct TaskScheduleInfo {
     // 🔥 文件夹管理器引用（用于子任务释放固定槽位）
     /// 可选，仅文件夹子任务需要
     pub folder_manager: Option<Arc<crate::downloader::FolderDownloadManager>>,
+}
+
+/// CDN 检测循环取样所需的任务共享引用（见 `ChunkScheduler::downloading_task_refs`）
+struct DownloadingTaskRefs {
+    speed_calc: Arc<Mutex<SpeedCalculator>>,
+    chunk_progress: Arc<crate::downloader::ChunkProgressTracker>,
 }
 
 impl std::fmt::Debug for TaskScheduleInfo {
@@ -1225,9 +1233,10 @@ impl ChunkScheduler {
         worker_guard: TaskTrackerToken,
         chunk_index: usize,
         task_info: TaskScheduleInfo,
-        // 🔥 以下 4 个参数在重构后仅在"任务完成路径"被调用，单分片失败不再触发整任务失败
+        // 🔥 active_tasks 仅用于预算许可缺失时的一次性 auto_requeue 防重；
+        // 下面 3 个参数在重构后仅在"任务完成路径"被调用，单分片失败不再触发整任务失败
         // 保留参数是为了兼容现有调用点，unused 警告通过 _ 前缀抑制
-        _active_tasks: Arc<RwLock<HashMap<String, TaskScheduleInfo>>>,
+        active_tasks: Arc<RwLock<HashMap<String, TaskScheduleInfo>>>,
         slot_pool: Arc<ChunkSlotPool>,
         global_active_count: Arc<AtomicUsize>,
         _backup_notification_tx: Arc<
@@ -1335,6 +1344,31 @@ impl ChunkScheduler {
                     // 3) 任务级 active 计数归零
                     task_info.active_chunk_count.fetch_sub(1, Ordering::SeqCst);
 
+                    // 4) 退回等待队列。只回滚不处理的话，这个分片会被反复选中、反复拿不到许可，
+                    //    任务永远停在 Downloading 且速度为 0；分片也没有失败/冷却，
+                    //    快路（连续失败计数）和慢路（活跃 0 且无冷却）都不会触发。
+                    //    从 active_tasks 移除成功的那个分片线程才负责发送（与慢路同款防重），
+                    //    避免多个分片并发命中时重复累加 requeue_count。
+                    //    manager 端重排有次数上限，账号一直未注册时最终会置为 Failed 并带上原因。
+                    if !task_info.cancellation_token.is_cancelled()
+                        && active_tasks.write().await.remove(&task_id).is_some()
+                    {
+                        if let Some(ref tx) = task_info.requeue_tx {
+                            let _ = tx.send(crate::downloader::manager::AutoRequeueRequest {
+                                task_id: task_id.clone(),
+                                reason: format!(
+                                    "账号 uid={} 未注册到下载预算调度器，无法获取下载许可",
+                                    task_uid.raw()
+                                ),
+                            });
+                        } else {
+                            error!(
+                                "任务 {} 无法获取下载许可且 requeue_tx 缺失，无法退回等待队列",
+                                task_id
+                            );
+                        }
+                    }
+
                     return;
                 }
             };
@@ -1374,6 +1408,7 @@ impl ChunkScheduler {
                 task_info.max_retries,                // 🔥 链接级重试次数（从配置读取）
                 task_info.fallback_mgr.clone(),       // 🔥 代理故障回退管理器
                 task_info.http11_trigger.clone(),     // 🔥 HTTP/2 降级触发器
+                Some(task_info.chunk_progress.clone()), // 🔥 线程级实时进度
             )
             .await;
 
@@ -2607,56 +2642,51 @@ impl ChunkScheduler {
         speeds
     }
 
-    /// 🔥 获取所有活跃任务的速度（仅速度值）
+    /// 指定任务是否处于可检测状态（正在下载且未下完），是则返回检测所需的共享引用
     ///
-    /// ⚠️ 修复问题4：过滤掉未开始和已完成的任务，避免停滞误判
-    /// ⚠️ 修复问题5：使用任务状态判断，而非 progress > 0
-    ///    - 原逻辑：progress > 0 才纳入检测，导致一开始就卡住的任务无法触发 CDN 刷新
-    ///    - 新逻辑：状态为 Downloading 就纳入检测，即使 progress = 0
-    ///
-    /// # 返回
-    /// 只包含有效任务的速度列表（状态为 Downloading 且未完成的任务）
-    pub async fn get_valid_task_speed_values(&self) -> Vec<u64> {
-        let tasks = self.active_tasks.read().await;
-        let mut speeds = Vec::new();
-
-        for task_info in tasks.values() {
-            // 获取任务状态和进度
-            let (status, progress_bytes, total_bytes) = {
-                let task = task_info.task.lock().await;
-                (
-                    task.status.clone(),
-                    task.downloaded_size,
-                    task_info.total_size,
-                )
-            };
-
-            // 过滤：只包含正在下载且未完成的任务
-            // status == Downloading: 任务正在下载中（包括 progress = 0 的情况）
-            // progress < total: 尚未完成
-            if status == crate::downloader::TaskStatus::Downloading && progress_bytes < total_bytes
-            {
-                let speed = {
-                    let calc = task_info.speed_calc.lock().await;
-                    calc.speed()
-                };
-                speeds.push(speed);
-            }
-        }
-
-        speeds
+    /// 检测循环每 5 秒调用一次，只取需要的几个 Arc，不克隆整个 `TaskScheduleInfo`
+    async fn downloading_task_refs(&self, task_id: &str) -> Option<DownloadingTaskRefs> {
+        let (task, total_size, refs) = {
+            let tasks = self.active_tasks.read().await;
+            let info = tasks.get(task_id)?;
+            (
+                info.task.clone(),
+                info.total_size,
+                DownloadingTaskRefs {
+                    speed_calc: info.speed_calc.clone(),
+                    chunk_progress: info.chunk_progress.clone(),
+                },
+            )
+        };
+        let (status, downloaded) = {
+            let task = task.lock().await;
+            (task.status.clone(), task.downloaded_size)
+        };
+        (status == crate::downloader::TaskStatus::Downloading && downloaded < total_size)
+            .then_some(refs)
     }
 
-    /// 🔥 获取全局总速度（所有活跃任务速度之和）
+    /// 🔥 获取指定任务的当前总速度（字节/秒）和真正在下载的线程数；任务不在下载中时返回 None
     ///
-    /// ⚠️ 修复问题3：速度异常检测应使用全局总速度，而非单任务速度
-    /// 当多任务下载时，新任务加入会分流带宽，单任务速度下降是正常的
-    /// 使用全局速度更准确反映整体网络状况
+    /// 速度异常检测按任务判断：多任务并发时一个任务正常、另一个卡住，
+    /// 全局总速度看不出来，卡住的任务永远不会刷新链接。
+    /// 检测循环用"总速度 / 线程数"判断，任务尾段线程变少时总速度的合法下降不会误判。
     ///
-    /// # 返回
-    /// 全局总速度（字节/秒）
-    pub async fn get_global_speed(&self) -> u64 {
-        self.get_valid_task_speed_values().await.iter().sum()
+    /// 线程数取 `chunk_progress`，不用 `active_chunk_count`：后者在获取预算许可之前就递增，
+    /// 包含还在排队等许可的分片，多账号抢预算时会把单线程平均速度稀释掉。
+    pub async fn get_task_speed_and_threads(&self, task_id: &str) -> Option<(u64, usize)> {
+        let refs = self.downloading_task_refs(task_id).await?;
+        let speed = refs.speed_calc.lock().await.speed();
+        Some((speed, refs.chunk_progress.active_threads()))
+    }
+
+    /// 🔥 获取指定任务各下载线程的实时累计字节快照；任务不在下载中时返回 None
+    pub async fn get_task_thread_progress(
+        &self,
+        task_id: &str,
+    ) -> Option<crate::downloader::chunk::ThreadProgressSnapshot> {
+        let refs = self.downloading_task_refs(task_id).await?;
+        Some(refs.chunk_progress.snapshot())
     }
 }
 
@@ -2679,6 +2709,7 @@ mod tests {
             speed_calc: Arc::new(Mutex::new(
                 crate::downloader::SpeedCalculator::with_default_window(),
             )),
+            chunk_progress: Arc::default(),
             client: Arc::new(std::sync::RwLock::new(reqwest::Client::new())),
             cookie: String::new(),
             referer: None,

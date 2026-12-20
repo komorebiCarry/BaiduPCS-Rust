@@ -1,7 +1,7 @@
 // 认证API处理器
 
 use crate::auth::{
-    CookieLoginAuth, CookieLoginApiRequest, PublicUserInfo, QRCode, QRCodeStatus,
+    CookieLoginApiRequest, CookieLoginAuth, PublicUserInfo, QRCode, QRCodeStatus,
     QRCodeStatusResponse, Uid, UserAuth,
 };
 use crate::common::ProxyType;
@@ -14,8 +14,11 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 /// 统一API响应格式
@@ -108,12 +111,11 @@ pub async fn qrcode_status(
     // 否则会在尚未扫码时直接用旧账号返回 Success，误报"账号添加成功"。
     if !params.add {
         if let Some(user) = state.active_user_auth().await {
-            info!(
-                "检测到已有活跃账号: UID={}, 验证 BDUSS 有效性...",
-                user.uid
-            );
+            info!("检测到已有活跃账号: UID={}, 验证 BDUSS 有效性...", user.uid);
 
-            match state.qrcode_auth.read().await.verify_bduss(&user.bduss).await {
+            // 同长轮询：先克隆再发网络请求，verify_bduss 期间不持有 qrcode_auth 读锁
+            let qrcode_auth = state.qrcode_auth.read().await.clone();
+            match qrcode_auth.verify_bduss(&user.bduss).await {
                 Ok(true) => {
                     info!("✅ BDUSS 仍然有效，直接返回登录成功状态");
 
@@ -146,7 +148,119 @@ pub async fn qrcode_status(
         }
     }
 
-    match state.qrcode_auth.read().await.poll_status(&params.sign).await {
+    // 单飞：同一个 sign 同一时间只有一个后台轮询任务。
+    // 轮询和登录成功后的初始化都在 tokio::spawn 里跑：前端请求超时断开时 Axum 会丢弃
+    // 本 handler，但不会打断后台任务——否则百度一次性下发的 v 码被消费后，
+    // 确认登录 / 预热 / 管理器初始化会停在半路，后续轮询再也拿不到登录结果。
+    let poll = {
+        let mut polls = lock_qrcode_polls();
+        polls.retain(|_, slot| match slot {
+            QrPollSlot::Done { at, .. } => at.elapsed() < QRCODE_RESULT_TTL,
+            QrPollSlot::InFlight(_) => true,
+        });
+        match polls.get(&params.sign) {
+            Some(QrPollSlot::Done { result, .. }) => {
+                return Ok(Json(ApiResponse::success(result.clone())));
+            }
+            Some(QrPollSlot::InFlight(poll)) => poll.clone(),
+            None => {
+                let sign = params.sign.clone();
+                let handle = tokio::spawn(poll_and_finalize(state.clone(), sign));
+                let poll = async move {
+                    handle
+                        .await
+                        .unwrap_or_else(|e| Err(format!("扫码状态轮询任务异常: {}", e)))
+                }
+                .boxed()
+                .shared();
+                polls.insert(params.sign.clone(), QrPollSlot::InFlight(poll.clone()));
+                poll
+            }
+        }
+    };
+
+    match poll.await {
+        Ok(status) => Ok(Json(ApiResponse::success(status))),
+        Err(message) => Ok(Json(ApiResponse::error(500, message))),
+    }
+}
+
+/// 扫码状态后台轮询的共享句柄（多个并发请求可同时等待同一个结果）
+type SharedQrPoll = Shared<BoxFuture<'static, Result<QRCodeStatusResponse, String>>>;
+
+enum QrPollSlot {
+    /// 正在向百度长轮询（或正在执行登录成功后的初始化）
+    InFlight(SharedQrPoll),
+    /// 已到终态（成功 / 失败 / 过期）的结果，供断开后重新发起的轮询直接取回
+    Done {
+        result: QRCodeStatusResponse,
+        at: Instant,
+    },
+}
+
+/// 终态结果缓存时长（二维码本身约 2 分钟过期，留足余量）
+const QRCODE_RESULT_TTL: Duration = Duration::from_secs(300);
+
+static QRCODE_POLLS: LazyLock<std::sync::Mutex<HashMap<String, QrPollSlot>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// 取 `QRCODE_POLLS` 锁；忽略中毒（表里只有缓存数据，不存在需要保护的不变式）
+fn lock_qrcode_polls() -> std::sync::MutexGuard<'static, HashMap<String, QrPollSlot>> {
+    QRCODE_POLLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 后台轮询任务结束时（含 panic 展开）清理仍处于 InFlight 的槽位，
+/// 否则该 sign 会永久残留，后续请求一直等待一个已经不存在的任务
+struct InFlightSlotGuard(String);
+
+impl Drop for InFlightSlotGuard {
+    fn drop(&mut self) {
+        let mut polls = lock_qrcode_polls();
+        if matches!(polls.get(&self.0), Some(QrPollSlot::InFlight(_))) {
+            polls.remove(&self.0);
+        }
+    }
+}
+
+/// 扫码成功但后续初始化失败：账号未激活，按失败返回，让用户重新扫码
+fn login_init_failed(step: &str, err: impl std::fmt::Display) -> QRCodeStatusResponse {
+    QRCodeStatusResponse::Failed {
+        reason: format!("扫码成功，但{}，请重新扫码: {}", step, err),
+    }
+}
+
+/// 后台执行一次扫码状态轮询；登录成功时同时完成会话保存和用户资源初始化。
+///
+/// 结束时更新 `QRCODE_POLLS`：终态结果缓存起来；非终态（以及出错 / panic）由守卫移除槽位，
+/// 让下一次请求重新轮询。
+async fn poll_and_finalize(state: AppState, sign: String) -> Result<QRCodeStatusResponse, String> {
+    let _slot_guard = InFlightSlotGuard(sign.clone());
+    let result = poll_and_handle_success(&state, &sign).await;
+
+    if let Ok(status) = &result {
+        if status.is_terminal() {
+            lock_qrcode_polls().insert(
+                sign,
+                QrPollSlot::Done {
+                    result: status.clone(),
+                    at: Instant::now(),
+                },
+            );
+        }
+    }
+    result
+}
+
+async fn poll_and_handle_success(
+    state: &AppState,
+    sign: &str,
+) -> Result<QRCodeStatusResponse, String> {
+    // 克隆一份客户端再轮询（内部是 Arc，共享 cookie 与连接池）：长轮询要挂起 30~40 秒，
+    // 期间不能持有 qrcode_auth 读锁，否则代理热更新的写锁会被阻塞，
+    // 写优先的 RwLock 还会顺带堵住期间新的生成二维码等请求
+    let qrcode_auth = state.qrcode_auth.read().await.clone();
+    let polled = qrcode_auth.poll_status(sign).await;
+    match polled {
         Ok(status) => {
             // 如果登录成功，保存会话并初始化用户资源
             if let QRCodeStatus::Success { ref user, .. } = status {
@@ -157,9 +271,11 @@ pub async fn qrcode_status(
                 let mut session = state.session_manager.lock().await;
 
                 // 先保存基本会话信息
+                // 以下初始化任一步失败都返回 Failed 而不是 Success：账号尚未激活，
+                // 返回 Success 会让前端跳转到文件页但实际未登录（且终态结果会被缓存）
                 if let Err(e) = session.save_session(user).await {
                     error!("❌ 保存会话失败: {}", e);
-                    return Ok(Json(ApiResponse::success((&status).into())));
+                    return Ok(login_init_failed("保存会话失败", e));
                 }
 
                 info!(
@@ -181,7 +297,8 @@ pub async fn qrcode_status(
                 drop(config_guard);
 
                 // 设置代理回退管理器的用户代理配置
-                state.fallback_mgr
+                state
+                    .fallback_mgr
                     .set_user_proxy_config(proxy_config.clone())
                     .await;
 
@@ -190,11 +307,15 @@ pub async fn qrcode_status(
                 } else {
                     None
                 };
-                let client = match crate::netdisk::NetdiskClient::new_with_proxy(user.clone(), proxy_config.as_ref(), fallback_for_client.clone()) {
+                let client = match crate::netdisk::NetdiskClient::new_with_proxy(
+                    user.clone(),
+                    proxy_config.as_ref(),
+                    fallback_for_client.clone(),
+                ) {
                     Ok(c) => c,
                     Err(e) => {
                         error!("初始化网盘客户端失败: {}", e);
-                        return Ok(Json(ApiResponse::success((&status).into())));
+                        return Ok(login_init_failed("初始化网盘客户端失败", e));
                     }
                 };
 
@@ -236,7 +357,8 @@ pub async fn qrcode_status(
                 let config = state.config.read().await;
                 let download_dir = config.download.download_dir.clone();
                 let cc = &updated_user.custom_config;
-                let vip = crate::downloader::budget_scheduler::VipType::from_raw(updated_user.vip_type);
+                let vip =
+                    crate::downloader::budget_scheduler::VipType::from_raw(updated_user.vip_type);
                 let recommended_threads = match vip {
                     crate::downloader::budget_scheduler::VipType::Normal => {
                         config.multi_account_vip_recommended.normal.threads
@@ -422,31 +544,22 @@ pub async fn qrcode_status(
 
                         // 初始化扫描管理器（如尚未存在）+ 注入 upload manager 池
                         {
-                            let scan_already_set =
-                                state.scan_manager.read().await.is_some();
+                            let scan_already_set = state.scan_manager.read().await.is_some();
                             if !scan_already_set {
-                                let max_pending = state
-                                    .config
-                                    .read()
-                                    .await
-                                    .scan
-                                    .max_pending_tasks;
-                                let wal_dir =
-                                    pm_arc.lock().await.wal_dir().clone();
-                                let scan_mgr =
-                                    crate::uploader::ScanManager::new_with_owner(
-                                        Arc::clone(&upload_manager_arc),
-                                        Arc::clone(&state.ws_manager),
-                                        Arc::clone(&state.memory_monitor),
-                                        wal_dir,
-                                        max_pending,
-                                        Some(crate::auth::Uid::new(updated_user.uid)),
-                                    );
+                                let max_pending = state.config.read().await.scan.max_pending_tasks;
+                                let wal_dir = pm_arc.lock().await.wal_dir().clone();
+                                let scan_mgr = crate::uploader::ScanManager::new_with_owner(
+                                    Arc::clone(&upload_manager_arc),
+                                    Arc::clone(&state.ws_manager),
+                                    Arc::clone(&state.memory_monitor),
+                                    wal_dir,
+                                    max_pending,
+                                    Some(crate::auth::Uid::new(updated_user.uid)),
+                                );
                                 scan_mgr
                                     .set_upload_manager_pool(Arc::clone(&state.upload_managers))
                                     .await;
-                                *state.scan_manager.write().await =
-                                    Some(Arc::new(scan_mgr));
+                                *state.scan_manager.write().await = Some(Arc::new(scan_mgr));
                                 info!("✅ 扫描管理器已初始化（含 per-uid upload 池）");
                             } else if let Some(scan_mgr) =
                                 state.scan_manager.read().await.as_ref().cloned()
@@ -474,11 +587,8 @@ pub async fn qrcode_status(
                         // 🔥 autobackup 提供 encryption_config_store 后，
                         // 统一为所有 per-uid manager 注入运行时依赖
                         // （folder_manager / snapshot / encryption_config_store / sender 共享）
-                        let registered_uids: Vec<crate::auth::Uid> = state
-                            .download_managers
-                            .iter()
-                            .map(|e| *e.key())
-                            .collect();
+                        let registered_uids: Vec<crate::auth::Uid> =
+                            state.download_managers.iter().map(|e| *e.key()).collect();
                         for uid in registered_uids {
                             if let Err(e) = state.wire_manager_runtime_deps_for_uid(uid).await {
                                 warn!(
@@ -498,26 +608,24 @@ pub async fn qrcode_status(
                         info!("✅ 离线下载监听服务初始化完成");
 
                         // 🔥 登录成功后激活账号 + 广播事件
-                        if let Err(e) =
-                            add_account_and_activate(&state, updated_user.clone()).await
+                        if let Err(e) = add_account_and_activate(&state, updated_user.clone()).await
                         {
                             error!("qrcode_status add_account_and_activate 失败: {}", e);
+                            return Ok(login_init_failed("激活账号失败", e));
                         }
                     }
                     Err(e) => {
                         error!("❌ 初始化下载管理器失败: {}", e);
+                        return Ok(login_init_failed("初始化下载管理器失败", e));
                     }
                 }
             }
 
-            Ok(Json(ApiResponse::success((&status).into())))
+            Ok((&status).into())
         }
         Err(e) => {
             error!("查询扫码状态失败: {}", e);
-            Ok(Json(ApiResponse::error(
-                500,
-                format!("Failed to poll status: {}", e),
-            )))
+            Err(format!("Failed to poll status: {}", e))
         }
     }
 }
@@ -543,7 +651,10 @@ pub async fn get_current_user(
         }
     };
 
-    info!("✅ 找到活跃账号: UID={}, 用户名={}", user.uid, user.username);
+    info!(
+        "✅ 找到活跃账号: UID={}, 用户名={}",
+        user.uid, user.username
+    );
 
     // 验证 BDUSS 是否仍然有效
     match state
@@ -711,7 +822,7 @@ pub async fn cookie_login(
     let has_ptoken = user.ptoken.is_some();
 
     if !has_ptoken {
-        warn!("Cookie 中缺少 PTOKEN，预热将被跳过 → panpsc/csrf_token/bdstoken 无法获取，转存等功能不可用");
+        warn!("Cookie 中缺少 PTOKEN，无法走完整预热，只能尝试用现有 Cookie 直接获取 bdstoken");
     }
 
     // 🔥 登录成功后注册到 AccountManager + 切换活跃账号 + 广播事件
@@ -733,19 +844,16 @@ pub async fn cookie_login(
     }
 
     // 返回最新内存中的用户信息（包含预热后更新的字段）
-    let final_user = state
-        .current_user
-        .read()
-        .await
-        .clone()
-        .unwrap_or(user);
+    let final_user = state.current_user.read().await.clone().unwrap_or(user);
 
     // 根据预热结果决定响应 message
-    let warmup_ok = final_user.panpsc.is_some() && final_user.csrf_token.is_some();
+    // 创建文件夹 / 上传 / 转存真正依赖的是 bdstoken；csrfToken 只是随 Cookie 下发，
+    // 无 PTOKEN 时的快捷路径也拿不到它，不能作为预热成功的判断依据。
+    let warmup_ok = final_user.bdstoken.is_some();
     let message = if warmup_ok {
         "登录成功，预热完成".to_string()
     } else if !has_ptoken {
-        "登录成功（未预热）。文件浏览和下载可正常使用；创建文件夹、上传、转存到新目录等操作需要预热（bdstoken），可能失败。建议从浏览器 Network 请求头复制包含 PTOKEN 的完整 Cookie 以获得完整功能".to_string()
+        "登录成功（未预热）。文件浏览和下载可正常使用；创建文件夹、上传、转存到新目录等操作需要预热（bdstoken），可能失败。建议按页面说明从 passport.baidu.com 复制包含 PTOKEN 的 Cookie 以获得完整功能".to_string()
     } else {
         "登录成功（预热失败，可能为网络问题）。文件浏览和下载正常；创建文件夹、上传等操作可能受影响，可尝试重新登录".to_string()
     };
@@ -753,8 +861,11 @@ pub async fn cookie_login(
     if warmup_ok {
         info!("✅ Cookie 登录完成，预热成功: UID={}", final_user.uid);
     } else {
-        warn!("⚠️ Cookie 登录完成，但预热未成功: ptoken={}, panpsc={}",
-            has_ptoken, final_user.panpsc.is_some());
+        warn!(
+            "⚠️ Cookie 登录完成，但预热未成功（无 bdstoken）: ptoken={}, panpsc={}",
+            has_ptoken,
+            final_user.panpsc.is_some()
+        );
     }
 
     Ok(Json(ApiResponse::success_with_message(
@@ -812,7 +923,10 @@ pub async fn add_account_and_activate(state: &AppState, user: UserAuth) -> anyho
     }
 
     // Step 2: 注册到 BudgetScheduler
-    state.budget_scheduler.add_account(uid, vip, dl_req, up_req).await;
+    state
+        .budget_scheduler
+        .add_account(uid, vip, dl_req, up_req)
+        .await;
     info!(
         "add_account_and_activate: uid={} 已注册到 BudgetScheduler (vip={:?}, auto={}, dl_req={:?}, up_req={:?})",
         uid.raw(), vip, auto, dl_req, up_req

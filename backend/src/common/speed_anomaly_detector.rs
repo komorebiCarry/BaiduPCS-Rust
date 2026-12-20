@@ -1,6 +1,6 @@
 //! 速度异常检测器
 //!
-//! 基于基线速度检测全局速度异常下降
+//! 基于基线速度检测单个任务的单线程平均速度异常下降
 //!
 //! 核心机制：
 //! 1. 在任务启动后建立基线速度
@@ -22,7 +22,10 @@ pub struct SpeedAnomalyConfig {
     pub duration_threshold_secs: u64,
     /// 检查间隔（秒）
     pub check_interval_secs: u64,
-    /// 最小基线速度（字节/秒）- 避免基线太低导致误判
+    /// 最小基线速度（字节/秒）- 基线低于此值时不做下降判定
+    ///
+    /// 不能把基线抬到这个值：稳定的慢速会被算成持续"下降"，按刷新最小间隔无限刷新链接。
+    /// 接近 0 速的情况由线程停滞检测负责。
     pub min_baseline_speed: u64,
 }
 
@@ -70,7 +73,8 @@ impl SpeedAnomalyDetector {
     /// 检查速度异常
     ///
     /// # 参数
-    /// * `current_speed` - 当前全局速度（字节/秒），从 ChunkScheduler.get_global_speed() 获取
+    /// * `current_speed` - 本任务当前单线程平均速度（字节/秒），
+    ///   由 ChunkScheduler::get_task_speed_and_threads() 的总速度除以活跃线程数得到
     ///
     /// # 返回
     /// - `true`: 检测到异常，需要刷新链接
@@ -81,8 +85,8 @@ impl SpeedAnomalyDetector {
         // 1. 检查是否到了建立基线的时间
         if self.baseline_established.load(Ordering::SeqCst) == 0 {
             if elapsed.as_secs() >= self.config.baseline_establish_secs {
-                // 建立基线
-                let baseline = current_speed.max(self.config.min_baseline_speed);
+                // 建立基线（取实测值，低于最小值时后面暂停判定，见 min_baseline_speed）
+                let baseline = current_speed;
                 self.baseline_speed.store(baseline, Ordering::SeqCst);
                 self.baseline_established.store(1, Ordering::SeqCst);
                 info!("📊 基线速度已建立: {:.2} KB/s", baseline as f64 / 1024.0);
@@ -91,7 +95,12 @@ impl SpeedAnomalyDetector {
         }
 
         let baseline = self.baseline_speed.load(Ordering::SeqCst);
-        if baseline == 0 {
+        // 基线太低时下降比例没有意义，暂停判定；速度回升后基线随之抬高，自动恢复判定
+        if baseline == 0 || baseline < self.config.min_baseline_speed {
+            self.slow_duration_secs.store(0, Ordering::SeqCst);
+            if current_speed > baseline {
+                self.baseline_speed.store(current_speed, Ordering::SeqCst);
+            }
             return false;
         }
 
@@ -131,9 +140,8 @@ impl SpeedAnomalyDetector {
                 // 重置持续时间
                 self.slow_duration_secs.store(0, Ordering::SeqCst);
 
-                // 更新基线（使用当前速度，但不低于最小值）
-                let new_baseline = current_speed.max(self.config.min_baseline_speed);
-                self.baseline_speed.store(new_baseline, Ordering::SeqCst);
+                // 以当前速度作为新基线（低于最小值时暂停判定，直到速度回升）
+                self.baseline_speed.store(current_speed, Ordering::SeqCst);
 
                 return true;
             }
@@ -239,5 +247,53 @@ mod tests {
         // 速度提升，基线应更新
         detector.check(2_000_000);
         assert_eq!(detector.baseline_speed(), 2_000_000);
+    }
+
+    fn low_baseline_config() -> SpeedAnomalyConfig {
+        SpeedAnomalyConfig {
+            baseline_establish_secs: 0,
+            speed_drop_threshold: 0.5,
+            duration_threshold_secs: 10,
+            check_interval_secs: 5,
+            min_baseline_speed: 100 * 1024,
+        }
+    }
+
+    #[test]
+    fn test_steady_slow_speed_never_triggers() {
+        // 单线程稳定 40KB/s（低于最小基线）：不能被当成持续下降而反复触发
+        let detector = SpeedAnomalyDetector::new(low_baseline_config());
+        detector.check(40 * 1024);
+        assert_eq!(detector.baseline_speed(), 40 * 1024);
+        for _ in 0..20 {
+            assert!(!detector.check(40 * 1024));
+        }
+    }
+
+    #[test]
+    fn test_drop_below_min_triggers_once_then_pauses() {
+        let detector = SpeedAnomalyDetector::new(low_baseline_config());
+        detector.check(1_000_000);
+
+        // 从 1MB/s 掉到 30KB/s：持续 10 秒触发一次
+        assert!(!detector.check(30 * 1024));
+        assert!(detector.check(30 * 1024));
+
+        // 新基线低于最小值：之后维持慢速不再反复触发
+        for _ in 0..20 {
+            assert!(!detector.check(30 * 1024));
+        }
+    }
+
+    #[test]
+    fn test_low_baseline_resumes_after_speed_recovers() {
+        let detector = SpeedAnomalyDetector::new(low_baseline_config());
+        detector.check(40 * 1024);
+
+        // 速度回升到 1MB/s：基线抬高、恢复判定
+        assert!(!detector.check(1_000_000));
+        assert_eq!(detector.baseline_speed(), 1_000_000);
+        assert!(!detector.check(300_000));
+        assert!(detector.check(300_000));
     }
 }

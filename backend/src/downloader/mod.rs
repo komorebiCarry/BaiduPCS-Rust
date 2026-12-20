@@ -9,7 +9,7 @@ pub mod progress;
 pub mod scheduler;
 pub mod task;
 
-pub use chunk::{Chunk, ChunkFailureAction, ChunkManager};
+pub use chunk::{Chunk, ChunkFailureAction, ChunkManager, ChunkProgressTracker};
 pub use engine::{ChunkDownloadFailure, DownloadEngine, UrlHealthManager};
 pub use folder::{FolderDownload, FolderStatus, PendingFile};
 pub use folder_manager::FolderDownloadManager;

@@ -104,9 +104,9 @@ impl SpeedCalculator {
     /// 落盘瞬间放大。
     ///
     /// 右端点取 `Instant::now()` 而非最后一个快照，是有意为之：这样 `speed()`
-    /// 是一个自洽的纯函数，不依赖外部刷新循环存活。CDN 停滞检测
-    /// （`ChunkScheduler::get_valid_task_speed_values`）是直接调用它的，
-    /// 若右端点取最后一个快照，刷新循环一旦停摆，停滞检测读到的就是一个
+    /// 是一个自洽的纯函数，不依赖外部刷新循环存活。CDN 速度异常检测
+    /// （`ChunkScheduler::get_task_speed_and_threads`）是直接调用它的，
+    /// 若右端点取最后一个快照，刷新循环一旦停摆，异常检测读到的就是一个
     /// 永远不变的旧值 —— 那正是要修的毛病本身。
     ///
     /// 两层保险：有刷新循环时窗口会被推进、速度干净地衰减到 0；没有刷新循环时
@@ -222,7 +222,10 @@ mod tests {
         calc.add_sample_at(1024 * 1024, start + Duration::from_millis(500));
         calc.add_sample_at(1024 * 1024, start + Duration::from_secs(1));
 
-        assert_eq!(calc.speed_at(start + Duration::from_secs(1)), 2 * 1024 * 1024);
+        assert_eq!(
+            calc.speed_at(start + Duration::from_secs(1)),
+            2 * 1024 * 1024
+        );
     }
 
     /// 跨度不足一个测量周期时报 0，不外推。

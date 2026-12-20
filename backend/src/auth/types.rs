@@ -363,7 +363,7 @@ impl From<&UserAuth> for PublicUserInfo {
 }
 
 /// 扫码状态的 HTTP 响应（`QRCodeStatus` 的脱敏版本，成功时不回传凭证）
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum QRCodeStatusResponse {
     Waiting,
@@ -371,6 +371,16 @@ pub enum QRCodeStatusResponse {
     Success { user: PublicUserInfo },
     Expired,
     Failed { reason: String },
+}
+
+impl QRCodeStatusResponse {
+    /// 是否为终态（成功 / 过期 / 失败），终态之后不需要再轮询
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Success { .. } | Self::Expired | Self::Failed { .. }
+        )
+    }
 }
 
 impl From<&QRCodeStatus> for QRCodeStatusResponse {
