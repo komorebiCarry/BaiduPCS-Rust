@@ -268,6 +268,10 @@ pub async fn update_config(
         if raw.get("notification").is_none() {
             new_config.notification = guard.notification.clone();
         }
+        // 前端设置页不编辑 stream 段：缺省时保留服务端当前值（含手改 app.toml 的自定义值）
+        if raw.get("stream").is_none() {
+            new_config.stream = guard.stream.clone();
+        }
         if let Err(e) = new_config.notification.validate() {
             return Err(ApiError::BadRequest(format!("消息通知配置校验失败: {}", e)));
         }

@@ -136,6 +136,22 @@ impl LinkCache {
             .collect()
     }
 
+    /// 测试用：直接放入一份链接，不走 locatedownload
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self, key: LinkKey, urls: Vec<String>) {
+        self.entries.insert(
+            key,
+            Arc::new(Mutex::new(Some(LinkEntry {
+                snapshot: LinkSnapshot {
+                    generation: 0,
+                    urls: Arc::new(urls),
+                },
+                fetched_at: Instant::now(),
+                bad: HashSet::new(),
+            }))),
+        );
+    }
+
     /// 清除某账号的全部缓存（账号删除时调用）
     pub fn invalidate_uid(&self, uid: Uid) {
         self.entries.retain(|k, _| k.0 != uid);

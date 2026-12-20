@@ -334,6 +334,8 @@ pub struct AppState {
     pub cloud_dl_init_locks: Arc<tokio::sync::Mutex<HashMap<Uid, Arc<tokio::sync::Mutex<()>>>>>,
     /// 🔥 代理故障回退管理器
     pub fallback_mgr: Arc<ProxyFallbackManager>,
+    /// 在线播放服务（票据、链接缓存、上游并发）
+    pub stream: Arc<crate::stream::StreamService>,
     /// 🔥 扫描管理器（用户登录后创建）
     pub scan_manager: Arc<RwLock<Option<Arc<ScanManager>>>>,
     /// 多账号资源配额调度器
@@ -641,6 +643,7 @@ impl AppState {
             // 由上方迁移路径预先创建并按需 store(true)，此处直接 move 进 self。
             readonly_mode,
             readonly_reason: Arc::new(RwLock::new(readonly_reason_init)),
+            stream: Arc::new(crate::stream::StreamService::new(&config.stream)),
             config: Arc::new(RwLock::new(config)),
             persistence_manager: Arc::new(Mutex::new(persistence_manager)),
             ws_manager,
@@ -3052,6 +3055,8 @@ impl AppState {
             let mut pool = self.client_pool.write().await;
             pool.remove_client(uid);
         }
+        // 6.1) 吊销该账号的播放票据、清空链接缓存
+        self.stream.forget_uid(uid);
 
         // 7) account_manager 删除
         self.account_manager.lock().await.delete_user(uid).await?;

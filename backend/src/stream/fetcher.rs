@@ -1,17 +1,21 @@
 //! 上游拉取：把请求区间拆成 ≤ 会员 Range 上限的子请求，有序预读后按顺序输出
 //!
-//! 每个子请求整块读进内存再产出（会员 4–5MB、普通号 1MB），首个子请求缩小到 512KB 以降低首字节延迟。
+//! 首个子请求（512KB）边收边转发以降低首字节延迟；之后的子请求（会员 4–5MB、普通号 1MB）
+//! 整块读进内存再产出。
 //! 不 spawn 脱离的任务：浏览器 seek / 关闭时 axum drop 响应体，在途的 reqwest future
 //! 随之 drop，上游连接自然关闭。
 
+use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
+use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use reqwest::{Client, StatusCode};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 use super::link_cache::{LinkCache, LinkKey};
@@ -81,26 +85,143 @@ pub fn split_range(start: u64, end: u64, first: u64, sub: u64) -> Vec<(u64, u64)
     out
 }
 
-/// 按顺序输出 `[start, end]` 的字节流，同时最多 `prefetch_depth` 个子请求在途
+/// 按顺序输出 `[start, end]` 的字节流
+///
+/// 首个子请求边收边转发（播放器尽快拿到文件头 / moov），期间后续子请求照常预读；
+/// 之后的子请求整块缓冲后按顺序输出，同时最多 `prefetch_depth` 个在途。
 pub fn fetch_range_stream(
     ctx: Arc<FetchCtx>,
     start: u64,
     end: u64,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
-    let ranges = split_range(start, end, FIRST_SUB_REQUEST_SIZE, ctx.sub_size);
+    let mut ranges = split_range(start, end, FIRST_SUB_REQUEST_SIZE, ctx.sub_size);
+    let (first_start, first_end) = ranges.remove(0);
     let depth = ctx.prefetch_depth.max(1);
-    futures::stream::iter(ranges.into_iter().enumerate())
-        .map(move |(seq, (s, e))| {
-            let ctx = ctx.clone();
-            async move { fetch_one(&ctx, seq, s, e).await }
-        })
-        .buffered(depth)
-        .map(|r| {
-            r.map_err(|e| {
-                warn!("播放上游拉取失败，中断响应: {:#}", e);
-                std::io::Error::other(format!("{:#}", e))
+
+    let mut first = Some(first_passthrough(ctx.clone(), first_start, first_end));
+    let mut rest = Box::pin(
+        futures::stream::iter(ranges.into_iter().enumerate())
+            .map(move |(i, (s, e))| {
+                let ctx = ctx.clone();
+                async move { fetch_one(&ctx, i + 1, s, e).await }
             })
+            .buffered(depth)
+            .boxed()
+            .peekable(),
+    );
+    let mut failed = false;
+
+    futures::stream::poll_fn(move |cx| {
+        if failed {
+            return Poll::Ready(None);
+        }
+        let item = match first.as_mut() {
+            Some(f) => {
+                // 首块透传期间也推动后续子请求的预读（结果暂存在 peek 槽里）
+                let _ = rest.as_mut().poll_peek(cx);
+                match f.poll_next_unpin(cx) {
+                    Poll::Ready(None) => {
+                        first = None;
+                        rest.as_mut().poll_next(cx)
+                    }
+                    other => other,
+                }
+            }
+            None => rest.as_mut().poll_next(cx),
+        };
+        // 出错后结束整个流：不能跳过缺口继续输出后面的数据
+        if let Poll::Ready(Some(Err(_))) = &item {
+            failed = true;
+        }
+        item
+    })
+    .map(|r| {
+        r.map_err(|e| {
+            warn!("播放上游拉取失败，中断响应: {:#}", e);
+            std::io::Error::other(format!("{:#}", e))
         })
+    })
+}
+
+/// 首个子请求的透传状态
+enum FirstState {
+    Open,
+    Body {
+        resp: reqwest::Response,
+        permit: OwnedSemaphorePermit,
+        pos: u64,
+        idx: usize,
+        began: Instant,
+    },
+    Done,
+}
+
+/// 首个子请求：拿到响应头后逐块转发；中途断流时剩余部分改走 [`fetch_one`] 整块重拉，
+/// 播放器看不到中断
+fn first_passthrough(
+    ctx: Arc<FetchCtx>,
+    start: u64,
+    end: u64,
+) -> BoxStream<'static, Result<Bytes>> {
+    futures::stream::unfold(FirstState::Open, move |state| {
+        let ctx = ctx.clone();
+        async move {
+            let (mut resp, permit, pos, idx, began) = match state {
+                FirstState::Done => return None,
+                FirstState::Open => {
+                    let began = Instant::now();
+                    match with_links(&ctx, 0, |url| open_range(&ctx, url, start, end)).await {
+                        Ok(((resp, permit), idx)) => (resp, permit, start, idx, began),
+                        Err(e) => return Some((Err(e), FirstState::Done)),
+                    }
+                }
+                FirstState::Body {
+                    resp,
+                    permit,
+                    pos,
+                    idx,
+                    began,
+                } => (resp, permit, pos, idx, began),
+            };
+
+            let failure = match read_chunk(&mut resp).await {
+                Ok(Some(chunk)) => {
+                    let remaining = (end + 1 - pos) as usize;
+                    let chunk = if chunk.len() > remaining {
+                        chunk.slice(..remaining)
+                    } else {
+                        chunk
+                    };
+                    let next = pos + chunk.len() as u64;
+                    if next > end {
+                        log_sub_request(&ctx, 0, start, end, idx, began.elapsed());
+                        return Some((Ok(chunk), FirstState::Done));
+                    }
+                    return Some((
+                        Ok(chunk),
+                        FirstState::Body {
+                            resp,
+                            permit,
+                            pos: next,
+                            idx,
+                            began,
+                        },
+                    ));
+                }
+                Ok(None) => anyhow::anyhow!("上游提前结束"),
+                Err(Failure::Transient(e) | Failure::BadLink(e) | Failure::Fatal(e)) => e,
+            };
+
+            drop(resp);
+            drop(permit);
+            warn!(
+                "播放首块透传在 {}（{}-{}）中断，剩余部分整块重拉: {:#}",
+                pos, start, end, failure
+            );
+            Some((fetch_one(&ctx, 0, pos, end).await, FirstState::Done))
+        }
+    })
+    .boxed()
 }
 
 /// 子请求失败的处置
@@ -113,8 +234,45 @@ enum Failure {
     Fatal(anyhow::Error),
 }
 
-/// 拉取一个子区间：网络错误同链接退避重试，链接失效换下一条，整批失效刷新一次链接
+/// 拉取一个子区间（整块缓冲）
 async fn fetch_one(ctx: &FetchCtx, seq: usize, start: u64, end: u64) -> Result<Bytes> {
+    let ((bytes, elapsed), idx) =
+        with_links(ctx, seq, |url| request_range(ctx, url, start, end)).await?;
+    log_sub_request(ctx, seq, start, end, idx, elapsed);
+    Ok(bytes)
+}
+
+fn log_sub_request(
+    ctx: &FetchCtx,
+    seq: usize,
+    start: u64,
+    end: u64,
+    idx: usize,
+    elapsed: Duration,
+) {
+    let len = (end - start + 1) as f64;
+    let secs = elapsed.as_secs_f64().max(1e-3);
+    info!(
+        "播放子请求 #{}: uid={}, fs_id={}, bytes={}-{} ({:.0} KB), 链接#{}, 耗时 {:.0} ms, 速度 {:.2} MB/s",
+        seq,
+        ctx.uid,
+        ctx.fs_id,
+        start,
+        end,
+        len / 1024.0,
+        idx,
+        secs * 1000.0,
+        len / secs / 1024.0 / 1024.0
+    );
+}
+
+/// 按链接执行 `op`：网络错误同链接退避重试，链接失效换下一条，整批失效刷新一次链接。
+/// 返回结果和所用链接下标
+async fn with_links<T, F, Fut>(ctx: &FetchCtx, seq: usize, mut op: F) -> Result<(T, usize)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T, Failure>>,
+{
     let key = ctx.key();
     let mut stale_generation = None;
     let mut refreshed = false;
@@ -139,24 +297,8 @@ async fn fetch_one(ctx: &FetchCtx, seq: usize, start: u64, end: u64) -> Result<B
 
         let mut attempt = 0;
         let failure = loop {
-            match request_range(ctx, url, start, end).await {
-                Ok((bytes, elapsed)) => {
-                    let len = bytes.len() as f64;
-                    let secs = elapsed.as_secs_f64().max(1e-3);
-                    info!(
-                        "播放子请求 #{}: uid={}, fs_id={}, bytes={}-{} ({:.0} KB), 链接#{}, 耗时 {:.0} ms, 速度 {:.2} MB/s",
-                        seq,
-                        ctx.uid,
-                        ctx.fs_id,
-                        start,
-                        end,
-                        len / 1024.0,
-                        idx,
-                        secs * 1000.0,
-                        len / secs / 1024.0 / 1024.0
-                    );
-                    return Ok(bytes);
-                }
+            match op(url.clone()).await {
+                Ok(value) => return Ok((value, idx)),
                 Err(Failure::Transient(e)) if attempt < SAME_URL_RETRIES => {
                     attempt += 1;
                     let backoff = Duration::from_millis(500 << attempt);
@@ -185,26 +327,27 @@ async fn fetch_one(ctx: &FetchCtx, seq: usize, start: u64, end: u64) -> Result<B
     }
 }
 
-async fn request_range(
+/// 发出 Range 请求并校验响应头；返回的许可证要持有到响应体读完
+async fn open_range(
     ctx: &FetchCtx,
-    url: &str,
+    url: String,
     start: u64,
     end: u64,
-) -> Result<(Bytes, Duration), Failure> {
-    let _permit = ctx
+) -> Result<(reqwest::Response, OwnedSemaphorePermit), Failure> {
+    let permit = ctx
         .upstream_permits
-        .acquire()
+        .clone()
+        .acquire_owned()
         .await
         .map_err(|e| Failure::Fatal(e.into()))?;
-    let began = Instant::now();
     let send = ctx
         .http
-        .get(url)
+        .get(&url)
         .header("Cookie", format!("BDUSS={}", ctx.netdisk.bduss()))
         .header("Range", format!("bytes={}-{}", start, end))
         .timeout(MAX_SUB_REQUEST_DURATION)
         .send();
-    let mut resp = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, send)
+    let resp = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, send)
         .await
         .map_err(|_| Failure::Transient(anyhow::anyhow!("等待上游响应头超时")))?
         .map_err(|e| Failure::Transient(anyhow::Error::new(e).context("发送上游请求失败")))?;
@@ -238,36 +381,40 @@ async fn request_range(
             content_range
         )));
     }
+    Ok((resp, permit))
+}
 
+/// 读下一块响应体；连续 [`IDLE_READ_TIMEOUT`] 收不到数据判定卡死
+async fn read_chunk(resp: &mut reqwest::Response) -> Result<Option<Bytes>, Failure> {
+    tokio::time::timeout(IDLE_READ_TIMEOUT, resp.chunk())
+        .await
+        .map_err(|_| Failure::Transient(anyhow::anyhow!("上游 {:?} 内无数据", IDLE_READ_TIMEOUT)))?
+        .context("读取上游响应失败")
+        .map_err(Failure::Transient)
+}
+
+/// 发出 Range 请求并整块读完响应体
+async fn request_range(
+    ctx: &FetchCtx,
+    url: String,
+    start: u64,
+    end: u64,
+) -> Result<(Bytes, Duration), Failure> {
+    let began = Instant::now();
+    let (mut resp, _permit) = open_range(ctx, url, start, end).await?;
     let expected_len = end - start + 1;
     let mut buf = Vec::with_capacity(expected_len as usize);
-    loop {
-        let chunk = tokio::time::timeout(IDLE_READ_TIMEOUT, resp.chunk())
-            .await
-            .map_err(|_| {
-                Failure::Transient(anyhow::anyhow!(
-                    "上游 {:?} 内无数据（已收 {} / {} bytes）",
-                    IDLE_READ_TIMEOUT,
-                    buf.len(),
-                    expected_len
-                ))
-            })?
-            .context("读取上游响应失败")
-            .map_err(Failure::Transient)?;
-        match chunk {
-            Some(chunk) => buf.extend_from_slice(&chunk),
-            None => break,
-        }
+    while let Some(chunk) = read_chunk(&mut resp).await? {
+        buf.extend_from_slice(&chunk);
     }
-    let bytes = Bytes::from(buf);
-    if bytes.len() as u64 != expected_len {
+    if buf.len() as u64 != expected_len {
         return Err(Failure::Transient(anyhow::anyhow!(
             "上游返回长度不符: 实际 {} bytes，期望 {} bytes",
-            bytes.len(),
+            buf.len(),
             expected_len
         )));
     }
-    Ok((bytes, began.elapsed()))
+    Ok((Bytes::from(buf), began.elapsed()))
 }
 
 #[cfg(test)]
@@ -298,5 +445,131 @@ mod tests {
         assert_eq!(sub_request_size(VipType::Normal), 1024 * 1024);
         assert_eq!(sub_request_size(VipType::Vip), 4 * 1024 * 1024);
         assert_eq!(sub_request_size(VipType::Svip), MAX_RANGE_REQUEST_SIZE);
+    }
+
+    /// 本地模拟 CDN：`/good` 正常响应 Range；`/flaky` 第一次请求只发一部分就断开，之后正常
+    async fn spawn_fake_cdn(
+        payload: Arc<Vec<u8>>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::extract::{Path, State};
+        use axum::http::{header, HeaderMap};
+        use axum::response::Response;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let flaky_hits = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/:name",
+                axum::routing::get(
+                    |State((payload, flaky_hits)): State<(Arc<Vec<u8>>, Arc<AtomicUsize>)>,
+                     Path(name): Path<String>,
+                     headers: HeaderMap| async move {
+                        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+                        let crate::stream::range::RangeSpec::Partial { start, end } =
+                            crate::stream::range::parse_range(range, payload.len() as u64)
+                        else {
+                            panic!("测试只发单区间 Range: {:?}", range);
+                        };
+                        let body = payload[start as usize..=end as usize].to_vec();
+                        let truncate =
+                            name == "flaky" && flaky_hits.fetch_add(1, Ordering::SeqCst) == 0;
+                        let builder = Response::builder()
+                            .status(206)
+                            .header(header::CONTENT_LENGTH, body.len())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {}-{}/{}", start, end, payload.len()),
+                            );
+                        if truncate {
+                            // 声明完整长度，只发前 100KB 就结束：客户端读到提前 EOF
+                            let part = Bytes::from(body[..100 * 1024].to_vec());
+                            let stream = futures::stream::iter(vec![
+                                Ok::<_, std::io::Error>(part),
+                                Err(std::io::Error::other("cut")),
+                            ]);
+                            builder.body(axum::body::Body::from_stream(stream)).unwrap()
+                        } else {
+                            builder.body(axum::body::Body::from(body)).unwrap()
+                        }
+                    },
+                ),
+            )
+            .with_state((payload, flaky_hits.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{}", addr), flaky_hits)
+    }
+
+    fn test_ctx(base: &str, names: &[&str]) -> Arc<FetchCtx> {
+        let uid = Uid::new(1);
+        let links = Arc::new(LinkCache::new(10));
+        links.seed_for_test(
+            (uid, 7),
+            names.iter().map(|n| format!("{}/{}", base, n)).collect(),
+        );
+        Arc::new(FetchCtx {
+            uid,
+            fs_id: 7,
+            path: "/a.mp4".into(),
+            netdisk: Arc::new(
+                NetdiskClient::new(crate::auth::UserAuth::new(1, "u".into(), "bduss".into()))
+                    .unwrap(),
+            ),
+            http: Client::new(),
+            links,
+            upstream_permits: Arc::new(Semaphore::new(8)),
+            sub_size: 1024 * 1024,
+            prefetch_depth: 2,
+            link_offset: 0,
+        })
+    }
+
+    async fn collect(ctx: Arc<FetchCtx>, start: u64, end: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut stream = Box::pin(fetch_range_stream(ctx, start, end));
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        out
+    }
+
+    fn payload() -> Arc<Vec<u8>> {
+        Arc::new(
+            (0..3 * 1024 * 1024 + 123)
+                .map(|i| (i % 251) as u8)
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_stream_full_and_partial_ranges() {
+        let payload = payload();
+        let (base, _) = spawn_fake_cdn(payload.clone()).await;
+        let ctx = test_ctx(&base, &["good"]);
+
+        let len = payload.len() as u64;
+        assert_eq!(collect(ctx.clone(), 0, len - 1).await, *payload);
+        // 首块之后还有多个子请求，且起点不对齐
+        let (s, e) = (300_000u64, 2_900_000u64);
+        assert_eq!(
+            collect(ctx.clone(), s, e).await,
+            payload[s as usize..=e as usize]
+        );
+        // 小于首块的区间：只有透传部分
+        assert_eq!(collect(ctx, 10, 20).await, payload[10..=20]);
+    }
+
+    /// 首块透传中途断开：剩余部分整块重拉，输出仍与原文件逐字节一致
+    #[tokio::test]
+    async fn test_first_passthrough_recovers_from_mid_stream_cut() {
+        let payload = payload();
+        let (base, flaky_hits) = spawn_fake_cdn(payload.clone()).await;
+        let ctx = test_ctx(&base, &["flaky", "good"]);
+
+        let len = payload.len() as u64;
+        assert_eq!(collect(ctx, 0, len - 1).await, *payload);
+        // 首块确实走了一次被截断的请求，随后又从断点重拉
+        assert!(flaky_hits.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 }

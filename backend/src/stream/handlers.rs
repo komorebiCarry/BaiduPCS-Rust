@@ -20,12 +20,11 @@ use super::fetcher::{fetch_range_stream, sub_request_size, FetchCtx};
 use super::link_cache::LocateRateLimited;
 use super::range::{parse_range, RangeSpec};
 use super::ticket::{redact, RemoteSource, StreamTicket, TicketPurpose};
-use super::StreamState;
 use crate::auth::Uid;
 use crate::config::VipType;
 use crate::encryption::EncryptionService;
 use crate::server::handlers::ApiResponse;
-use crate::server::ApiError;
+use crate::server::{ApiError, AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct IssueTicketRequest {
@@ -49,11 +48,10 @@ pub struct IssueTicketResponse {
 
 /// 签发播放票据：按 uid 严格取客户端，校验 fs_id 与 path 对应
 pub async fn issue_ticket(
-    State(state): State<StreamState>,
+    State(state): State<AppState>,
     Json(req): Json<IssueTicketRequest>,
 ) -> Result<Json<ApiResponse<IssueTicketResponse>>, ApiError> {
     let client = state
-        .app
         .client_pool
         .read()
         .await
@@ -79,7 +77,7 @@ pub async fn issue_ticket(
         .first_or_octet_stream()
         .essence_str()
         .to_string();
-    let ticket = state.service.tickets.issue(
+    let ticket = state.stream.tickets.issue(
         req.uid,
         RemoteSource {
             fs_id: meta.fs_id,
@@ -115,12 +113,12 @@ pub async fn issue_ticket(
 
 /// 按票据流式返回文件内容，支持 Range / HEAD
 pub async fn play(
-    State(state): State<StreamState>,
+    State(state): State<AppState>,
     Path((ticket_id, _filename)): Path<(String, String)>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    let Some(ticket) = state.service.tickets.get_and_touch(&ticket_id) else {
+    let Some(ticket) = state.stream.tickets.get_and_touch(&ticket_id) else {
         return (StatusCode::NOT_FOUND, "播放链接无效或已过期").into_response();
     };
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
@@ -136,10 +134,10 @@ pub async fn play(
         return builder.body(Body::empty()).unwrap();
     }
 
-    let Some(netdisk) = state.app.client_pool.read().await.get_client(ticket.uid) else {
+    let Some(netdisk) = state.client_pool.read().await.get_client(ticket.uid) else {
         return (StatusCode::GONE, "文件所属账号已不可用").into_response();
     };
-    let http = match state.service.http_client(&state.app).await {
+    let http = match state.stream.http_client(&state).await {
         Ok(c) => c,
         Err(e) => {
             warn!("构建播放上游客户端失败: {:#}", e);
@@ -150,7 +148,7 @@ pub async fn play(
     // 先取链（命中缓存时无开销）：取链失败 / 限速在发响应头之前报出来
     let key = (ticket.uid, ticket.source.fs_id);
     if let Err(e) = state
-        .service
+        .stream
         .links
         .get(key, &netdisk, &ticket.source.path, None)
         .await
@@ -183,12 +181,12 @@ pub async fn play(
         path: ticket.source.path,
         netdisk,
         http,
-        links: state.service.links.clone(),
-        upstream_permits: state.service.upstream_permits.clone(),
+        links: state.stream.links.clone(),
+        upstream_permits: state.stream.upstream_permits.clone(),
         sub_size: sub_request_size(vip),
-        prefetch_depth: state.service.prefetch_depth,
+        prefetch_depth: state.stream.prefetch_depth,
         link_offset: state
-            .service
+            .stream
             .next_link_offset
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     });

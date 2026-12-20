@@ -78,6 +78,49 @@ pub struct AppConfig {
     /// 消息通知配置（Gotify / 通用 Webhook）；老配置缺该段时默认关闭
     #[serde(default)]
     pub notification: crate::notification::NotificationConfig,
+    /// 在线播放 / 预览配置
+    #[serde(default)]
+    pub stream: StreamConfig,
+}
+
+// ============================================================================
+// 在线播放配置
+// ============================================================================
+
+/// 在线播放 / 预览配置（重启后生效）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamConfig {
+    /// 所有播放会话合计的上游并发连接数
+    #[serde(default = "default_stream_max_upstream_connections")]
+    pub max_upstream_connections: usize,
+    /// 单个播放请求的预读深度（同时在途的子请求数）；普通号可调到 3 抵消单连接限速
+    #[serde(default = "default_stream_prefetch_depth")]
+    pub prefetch_depth: usize,
+    /// 同一账号每分钟最多取链次数，超过返回 429，避免频繁 seek 触发风控
+    #[serde(default = "default_stream_locate_rate_per_minute")]
+    pub locate_rate_per_minute: usize,
+}
+
+fn default_stream_max_upstream_connections() -> usize {
+    8
+}
+
+fn default_stream_prefetch_depth() -> usize {
+    2
+}
+
+fn default_stream_locate_rate_per_minute() -> usize {
+    20
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            max_upstream_connections: default_stream_max_upstream_connections(),
+            prefetch_depth: default_stream_prefetch_depth(),
+            locate_rate_per_minute: default_stream_locate_rate_per_minute(),
+        }
+    }
 }
 
 // ============================================================================
@@ -1373,6 +1416,7 @@ impl Default for AppConfig {
             share_sync: ShareSyncConfig::default(),
             ui: UiConfig::default(),
             notification: crate::notification::NotificationConfig::default(),
+            stream: StreamConfig::default(),
         }
     }
 }

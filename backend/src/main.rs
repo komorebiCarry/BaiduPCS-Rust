@@ -337,7 +337,17 @@ async fn main() -> anyhow::Result<()> {
 
     // 配置中间件层
     let middleware = ServiceBuilder::new()
-        .layer(TraceLayer::new_for_http()) // HTTP 请求日志
+        // HTTP 请求日志；播放链接里的票据只记前 6 位
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                tracing::debug_span!(
+                    "request",
+                    method = %req.method(),
+                    uri = %stream::redact_uri_for_log(req.uri()),
+                    version = ?req.version(),
+                )
+            }),
+        )
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -783,10 +793,7 @@ async fn main() -> anyhow::Result<()> {
             )),
         )
         .route("/play/:ticket/:filename", get(stream::handlers::play))
-        .with_state(stream::StreamState {
-            app: app_state.clone(),
-            service: Arc::new(stream::StreamService::default()),
-        });
+        .with_state(app_state.clone());
 
     // 自动检测前端资源目录
     let frontend_dir = detect_frontend_dir();
