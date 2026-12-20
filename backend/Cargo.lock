@@ -206,6 +206,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "md5",
+ "mime_guess",
  "notify",
  "parking_lot",
  "proptest",

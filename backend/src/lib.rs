@@ -58,6 +58,9 @@ pub mod cross_account;
 // 消息通知（Gotify / 通用 Webhook）
 pub mod notification;
 
+// 在线播放 / 预览（票据 + Range 流式转发）
+pub mod stream;
+
 // 导出常用类型
 pub use auth::{LoginRequest, LoginResponse, QRCode, QRCodeStatus, UserAuth};
 pub use config::AppConfig;

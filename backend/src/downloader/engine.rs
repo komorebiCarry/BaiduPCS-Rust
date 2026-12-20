@@ -1310,7 +1310,7 @@ impl DownloadEngine {
     /// # 参数
     /// - `proxy_config`: 代理配置
     /// - `force_http11`: 是否强制 HTTP/1.1（HTTP/2 降级期间为 true）
-    fn build_download_client(
+    pub(crate) fn build_download_client(
         proxy_config: Option<&ProxyConfig>,
         force_http11: bool,
     ) -> Result<Client> {
