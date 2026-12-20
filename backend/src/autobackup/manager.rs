@@ -8231,10 +8231,9 @@ impl AutoBackupManager {
 
         // 阶段 3：创建快照记录
         let encryption_config = self.encryption_config.read();
-        let algorithm_str = match encryption_config.algorithm {
-            EncryptionAlgorithm::Aes256Gcm => "aes256gcm",
-            EncryptionAlgorithm::ChaCha20Poly1305 => "chacha20poly1305",
-        };
+        // 分块加密（encrypt_file_with_progress）固定使用 AES-256-GCM，不随配置的算法变化，
+        // 快照必须记录实际算法，才能与文件头一致
+        let algorithm_str = "aes256gcm";
         let key_version = encryption_config.key_version;
         drop(encryption_config);
 

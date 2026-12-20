@@ -1,13 +1,13 @@
 [package]
 name = "baidu-netdisk-rust"
-version = "2.4.2"
+version = "2.5.0"
 edition = "2021"
 rust-version = "1.87"
 
 [dependencies]
 # Web框架（启用 WebSocket 支持）
 axum = { version = "0.7", features = ["ws"] }
-tower = "0.4"
+tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
 
 # 异步运行时
@@ -31,6 +31,10 @@ hex = "0.4"
 base64 = "0.21"
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
+# 边下边解：与 aes-gcm / chacha20poly1305 同源的底层流密码（stream::encrypted::progressive）
+aes = "0.8"
+ctr = "0.9"
+chacha20 = "0.9"
 rand = "0.8"
 argon2 = "0.5"
 
@@ -85,6 +89,7 @@ parking_lot = "0.12"
 
 # URL编码
 urlencoding = "2.1"
+mime_guess = "2.0"
 regex = "1.12.2"
 
 # 系统信息（内存监控）

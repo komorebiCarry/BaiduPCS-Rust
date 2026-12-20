@@ -101,6 +101,21 @@
                     />
                     <div class="form-tip">服务器监听的端口号，修改后需要重启服务器</div>
                   </el-form-item>
+
+                  <el-form-item
+                      v-if="formData.persistence"
+                      label="重启后自动继续"
+                      prop="persistence.auto_resume_on_restart"
+                  >
+                    <el-switch
+                        v-model="formData.persistence.auto_resume_on_restart"
+                        :disabled="formData.persistence.auto_recover_tasks === false"
+                    />
+                    <div class="form-tip">
+                      开启后，服务重启前未完成的下载、上传、文件夹下载任务会自动继续，
+                      仍按并发数排队；手动暂停的任务保持暂停。自动备份与分享同步任务不受此开关影响
+                    </div>
+                  </el-form-item>
                 </el-card>
 
                 <!-- 界面偏好 -->
@@ -690,6 +705,19 @@
                   <div class="form-tip" style="margin-top: 12px">
                     加密密钥用于自动备份和上传时的客户端侧加密。配置密钥后，可在创建备份任务或上传文件时选择是否启用加密。
                   </div>
+
+                  <template v-if="formData.stream">
+                    <el-divider content-position="left">在线播放</el-divider>
+                    <el-form-item label="加密音视频边下边解">
+                      <el-switch v-model="formData.stream.progressive_decrypt" />
+                      <div class="form-tip">
+                        开启后，加密音视频无需等整块（约 16MB）下载并校验完即可边下边播，起播和拖动更快（仍在本地解密，不会泄露密钥或内容）。保存后对下一次播放立即生效，无需重启。
+                        <div style="color: var(--el-color-danger, #f56c6c); margin-top: 4px">
+                          注意：完整性校验通过前的数据会先送进播放器，个人独享账号可放心开启；若与他人共享网盘账号，存在密文被篡改/投毒的风险，建议保持关闭。
+                        </div>
+                      </div>
+                    </el-form-item>
+                  </template>
                 </el-card>
 
                 <!-- 自动备份设置 -->

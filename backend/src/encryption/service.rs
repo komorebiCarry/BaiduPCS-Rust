@@ -23,6 +23,220 @@ const DEFAULT_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// 加密文件扩展名（使用通用的 .dat 后缀，避免被识别）
 pub const ENCRYPTED_FILE_EXTENSION: &str = ".dat";
 
+/// 循环读取直到 `buf` 填满或遇到 EOF，返回实际读到的字节数
+///
+/// `Read::read` 不保证一次读满（NFS/SMB/FUSE 等挂载卷上会出现 short read），
+/// 直接用单次 `read` 切块会让中间块长度不一致，破坏「块 i 偏移 = 头 + i × 定长块」的随机定位前提。
+fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// [`read_full`] 的异步版本
+async fn read_full_async<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]).await {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// 读取下一块的 Nonce；在块边界恰好遇到 EOF 时返回 `Ok(false)`
+///
+/// 解密按「读到 EOF」而不是按文件头的 `total_chunks` 循环：历史上加密端发生过 short read 的文件，
+/// 实际块数会多于文件头声明的块数，按 `total_chunks` 循环会静默丢弃尾部数据。
+fn read_chunk_nonce<R: Read>(
+    reader: &mut R,
+    nonce: &mut [u8; 12],
+    chunk_index: u32,
+) -> Result<bool> {
+    match read_full(reader, nonce)? {
+        0 => Ok(false),
+        12 => Ok(true),
+        n => Err(anyhow!(
+            "Chunk {} header truncated: expected 12 nonce bytes, got {}",
+            chunk_index,
+            n
+        )),
+    }
+}
+
+/// [`read_chunk_nonce`] 的异步版本
+async fn read_chunk_nonce_async<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    nonce: &mut [u8; 12],
+    chunk_index: u32,
+) -> Result<bool> {
+    match read_full_async(reader, nonce).await? {
+        0 => Ok(false),
+        12 => Ok(true),
+        n => Err(anyhow!(
+            "Chunk {} header truncated: expected 12 nonce bytes, got {}",
+            chunk_index,
+            n
+        )),
+    }
+}
+
+/// 解密结束后校验明文总量与文件头记录的原始大小
+///
+/// - 少于原始大小：数据缺失，报错
+/// - 多于原始大小：旧版加密不限制读取量，源文件在加密期间增长时会把增长部分也加密进去，
+///   这些块同样通过了 AEAD 校验，属于真实数据，只记 warn 并全部保留（旧版解密同样会输出它们）
+/// - 大小吻合但块数不一致：历史 short read 文件，只记 warn，数据已完整恢复
+fn verify_decrypted_size(
+    processed_bytes: u64,
+    original_size: u64,
+    chunks_read: u32,
+    total_chunks: u32,
+) -> Result<()> {
+    if processed_bytes < original_size {
+        return Err(anyhow!(
+            "Decrypted size mismatch: header says {} bytes, got only {} bytes ({} chunks, header declares {})",
+            original_size,
+            processed_bytes,
+            chunks_read,
+            total_chunks
+        ));
+    }
+    if processed_bytes > original_size {
+        tracing::warn!(
+            "加密文件解密出 {} 字节，多于文件头记录的 {} 字节（加密时源文件仍在增长），已全部保留",
+            processed_bytes,
+            original_size
+        );
+    } else if chunks_read != total_chunks {
+        tracing::warn!(
+            "加密文件实际块数 {} 与文件头声明的 {} 不一致（加密时发生过 short read），已按实际块完整解密",
+            chunks_read,
+            total_chunks
+        );
+    }
+    Ok(())
+}
+
+/// 校验块头里的密文长度，防止损坏 / 篡改的长度字段触发超大内存分配
+///
+/// 解密会读到 EOF，声明块之后的任意字节都可能被当成块头解析，必须设上限。
+fn check_ciphertext_len(
+    ciphertext_len: usize,
+    plain_chunk_size: usize,
+    chunk_index: u32,
+) -> Result<()> {
+    // AEAD tag 16 字节
+    let max_len = plain_chunk_size + 16;
+    if ciphertext_len > max_len {
+        return Err(anyhow!(
+            "Chunk {} ciphertext length {} exceeds maximum {}",
+            chunk_index,
+            ciphertext_len,
+            max_len
+        ));
+    }
+    Ok(())
+}
+
+/// 加密结束后校验：实际读取的字节数必须等于开始时的文件大小
+fn verify_encrypted_input_size(processed_bytes: u64, file_size: u64) -> Result<()> {
+    if processed_bytes != file_size {
+        return Err(anyhow!(
+            "Source file changed during encryption: expected {} bytes, read {} bytes",
+            file_size,
+            processed_bytes
+        ));
+    }
+    Ok(())
+}
+
+/// 文件头长度：magic 6 + algorithm 1 + master_nonce 12 + original_size 8 + total_chunks 4
+pub(crate) const HEADER_LEN: u64 = 31;
+/// 块头长度：chunk_nonce 12 + ct_len 4
+pub(crate) const CHUNK_HEADER_LEN: u64 = 16;
+/// AEAD tag 长度
+pub(crate) const TAG_LEN: u64 = 16;
+
+/// 分块加密文件的文件头
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EncryptedHeader {
+    /// 文件头里写的算法字节，历史文件不可信（实际一律是 AES-256-GCM 写入，见 write_encrypted_chunks）
+    pub algorithm_byte: u8,
+    pub master_nonce: [u8; 12],
+    pub original_size: u64,
+    pub total_chunks: u32,
+}
+
+/// 解析文件头（至少 [`HEADER_LEN`] 字节）；魔数不符时报错
+pub(crate) fn parse_header(buf: &[u8]) -> Result<EncryptedHeader> {
+    if buf.len() < HEADER_LEN as usize {
+        return Err(anyhow!(
+            "Encrypted header truncated: {} bytes, need {}",
+            buf.len(),
+            HEADER_LEN
+        ));
+    }
+    if &buf[..6] != MAGIC_V1 {
+        return Err(anyhow!("Invalid encrypted file format"));
+    }
+    let mut master_nonce = [0u8; 12];
+    master_nonce.copy_from_slice(&buf[7..19]);
+    Ok(EncryptedHeader {
+        algorithm_byte: buf[6],
+        master_nonce,
+        original_size: u64::from_le_bytes(buf[19..27].try_into().expect("8 bytes")),
+        total_chunks: u32::from_le_bytes(buf[27..31].try_into().expect("4 bytes")),
+    })
+}
+
+/// 派生块 Nonce：主 Nonce 最后 4 字节与块序号（LE）异或
+pub(crate) fn derive_chunk_nonce(master_nonce: &[u8; 12], chunk_index: u32) -> [u8; 12] {
+    let mut chunk_nonce = *master_nonce;
+    let index_bytes = chunk_index.to_le_bytes();
+    for i in 0..4 {
+        chunk_nonce[8 + i] ^= index_bytes[i];
+    }
+    chunk_nonce
+}
+
+/// 用指定算法和密钥解密单个块的密文（含 tag）；tag 校验失败返回 Err
+pub(crate) fn decrypt_chunk(
+    algorithm: EncryptionAlgorithm,
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    match algorithm {
+        EncryptionAlgorithm::Aes256Gcm => Aes256Gcm::new_from_slice(key)
+            .map_err(|e| anyhow!("Failed to create cipher: {}", e))?
+            .decrypt(Nonce::from_slice(nonce), ciphertext)
+            .map_err(|e| anyhow!("Chunk decryption failed: {}", e)),
+        EncryptionAlgorithm::ChaCha20Poly1305 => {
+            use chacha20poly1305::{ChaCha20Poly1305, KeyInit as ChaChaKeyInit};
+            ChaCha20Poly1305::new_from_slice(key)
+                .map_err(|e| anyhow!("Failed to create cipher: {}", e))?
+                .decrypt(chacha20poly1305::Nonce::from_slice(nonce), ciphertext)
+                .map_err(|e| anyhow!("Chunk decryption failed: {}", e))
+        }
+    }
+}
+
 /// 加密服务
 #[derive(Clone, Debug)]
 pub struct EncryptionService {
@@ -152,62 +366,7 @@ impl EncryptionService {
         input_path: &Path,
         output_path: &Path,
     ) -> Result<EncryptionMetadata> {
-        let input_file = std::fs::File::open(input_path)?;
-        let file_size = input_file.metadata()?.len();
-        let total_chunks = (file_size as usize).div_ceil(DEFAULT_CHUNK_SIZE) as u32;
-
-        let mut output_file = BufWriter::new(std::fs::File::create(output_path)?);
-
-        // 生成主 Nonce
-        let master_nonce = Self::generate_nonce();
-
-        // 写入文件头
-        output_file.write_all(MAGIC_V1)?;
-        output_file.write_all(&[self.algorithm as u8])?;
-        output_file.write_all(&master_nonce)?;
-        output_file.write_all(&file_size.to_le_bytes())?;
-        output_file.write_all(&total_chunks.to_le_bytes())?;
-
-        // 分块加密
-        let mut reader = BufReader::with_capacity(DEFAULT_CHUNK_SIZE, input_file);
-        let mut buffer = vec![0u8; DEFAULT_CHUNK_SIZE];
-        let mut chunk_index: u32 = 0;
-
-        let cipher = Aes256Gcm::new_from_slice(&self.master_key)
-            .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
-
-        loop {
-            let bytes_read = reader.read(&mut buffer)?;
-            if bytes_read == 0 {
-                break;
-            }
-
-            // 派生块 Nonce
-            let chunk_nonce = Self::derive_chunk_nonce(&master_nonce, chunk_index);
-            let nonce = Nonce::from_slice(&chunk_nonce);
-
-            // 加密当前块
-            let ciphertext = cipher
-                .encrypt(nonce, &buffer[..bytes_read])
-                .map_err(|e| anyhow!("Chunk {} encryption failed: {}", chunk_index, e))?;
-
-            // 写入块 Nonce 和密文
-            output_file.write_all(&chunk_nonce)?;
-            output_file.write_all(&(ciphertext.len() as u32).to_le_bytes())?;
-            output_file.write_all(&ciphertext)?;
-
-            chunk_index += 1;
-        }
-
-        output_file.flush()?;
-
-        Ok(EncryptionMetadata {
-            original_size: file_size,
-            encrypted_size: output_path.metadata()?.len(),
-            nonce: BASE64.encode(master_nonce),
-            algorithm: self.algorithm,
-            version: 1,
-        })
+        self.encrypt_file_chunked_with_progress(input_path, output_path, |_, _| {})
     }
 
     /// 加密文件（带进度回调）
@@ -235,22 +394,71 @@ impl EncryptionService {
     {
         let input_file = std::fs::File::open(input_path)?;
         let file_size = input_file.metadata()?.len();
-        let total_chunks = (file_size as usize).div_ceil(DEFAULT_CHUNK_SIZE) as u32;
+        self.encrypt_reader_chunked(input_file, file_size, output_path, progress_callback)
+    }
 
-        let mut output_file = BufWriter::new(std::fs::File::create(output_path)?);
+    /// 从 reader 分块加密，恰好读取 `file_size` 字节
+    ///
+    /// 每块（最后一块除外）都读满 `DEFAULT_CHUNK_SIZE`，保证块大小规整；
+    /// 读取量与 `file_size` 不一致（源文件在加密期间被截断）时报错，避免文件头与实际数据不符。
+    /// 失败时删除已写出的半成品，避免调用方在错误路径上遗留临时文件。
+    fn encrypt_reader_chunked<R: Read, F>(
+        &self,
+        reader: R,
+        file_size: u64,
+        output_path: &Path,
+        progress_callback: F,
+    ) -> Result<EncryptionMetadata>
+    where
+        F: Fn(u64, u64),
+    {
+        let output_file = BufWriter::new(std::fs::File::create(output_path)?);
+        // write_encrypted_chunks 按值接收 writer，返回时已关闭文件，Windows 上才能删除
+        let master_nonce =
+            match self.write_encrypted_chunks(reader, file_size, output_file, progress_callback) {
+                Ok(nonce) => nonce,
+                Err(e) => {
+                    let _ = std::fs::remove_file(output_path);
+                    return Err(e);
+                }
+            };
+
+        Ok(EncryptionMetadata {
+            original_size: file_size,
+            encrypted_size: output_path.metadata()?.len(),
+            nonce: BASE64.encode(master_nonce),
+            algorithm: EncryptionAlgorithm::Aes256Gcm,
+            version: 1,
+        })
+    }
+
+    /// 写出文件头和全部加密块，返回主 Nonce
+    fn write_encrypted_chunks<R: Read, W: Write, F>(
+        &self,
+        reader: R,
+        file_size: u64,
+        mut output_file: W,
+        progress_callback: F,
+    ) -> Result<[u8; 12]>
+    where
+        F: Fn(u64, u64),
+    {
+        let total_chunks = (file_size as usize).div_ceil(DEFAULT_CHUNK_SIZE) as u32;
 
         // 生成主 Nonce
         let master_nonce = Self::generate_nonce();
 
         // 写入文件头
+        // 分块加密固定使用 AES-256-GCM（见下方 cipher），头里写实际算法而不是 self.algorithm，
+        // 否则配置为 ChaCha20 时头部会与数据不符，按头选算法的解密方（decrypt-cli）会失败
         output_file.write_all(MAGIC_V1)?;
-        output_file.write_all(&[self.algorithm as u8])?;
+        output_file.write_all(&[EncryptionAlgorithm::Aes256Gcm as u8])?;
         output_file.write_all(&master_nonce)?;
         output_file.write_all(&file_size.to_le_bytes())?;
         output_file.write_all(&total_chunks.to_le_bytes())?;
 
-        // 分块加密
-        let mut reader = BufReader::with_capacity(DEFAULT_CHUNK_SIZE, input_file);
+        // 分块加密（take 保证源文件在加密期间增长时也只读开始时的大小）
+        let mut reader = reader.take(file_size);
         let mut buffer = vec![0u8; DEFAULT_CHUNK_SIZE];
         let mut chunk_index: u32 = 0;
         let mut processed_bytes: u64 = 0;
@@ -262,7 +470,7 @@ impl EncryptionService {
         progress_callback(0, file_size);
 
         loop {
-            let bytes_read = reader.read(&mut buffer)?;
+            let bytes_read = read_full(&mut reader, &mut buffer)?;
             if bytes_read == 0 {
                 break;
             }
@@ -288,15 +496,11 @@ impl EncryptionService {
             chunk_index += 1;
         }
 
+        verify_encrypted_input_size(processed_bytes, file_size)?;
+
         output_file.flush()?;
 
-        Ok(EncryptionMetadata {
-            original_size: file_size,
-            encrypted_size: output_path.metadata()?.len(),
-            nonce: BASE64.encode(master_nonce),
-            algorithm: self.algorithm,
-            version: 1,
-        })
+        Ok(master_nonce)
     }
 
     /// 解密文件（带进度回调）
@@ -398,19 +602,23 @@ impl EncryptionService {
         // 初始进度回调
         progress_callback(0, original_size);
 
-        // 分块解密
-        for chunk_index in 0..total_chunks {
+        // 分块解密：读到 EOF 为止，不信任文件头的 total_chunks（见 read_chunk_nonce）
+        let mut chunk_index: u32 = 0;
+        loop {
             if is_cancelled() {
                 return Err(anyhow!("Decryption cancelled"));
             }
             // 读取块 Nonce
             let mut chunk_nonce = [0u8; 12];
-            reader.read_exact(&mut chunk_nonce)?;
+            if !read_chunk_nonce(&mut reader, &mut chunk_nonce, chunk_index)? {
+                break;
+            }
 
             // 读取密文长度
             let mut len_bytes = [0u8; 4];
             reader.read_exact(&mut len_bytes)?;
             let ciphertext_len = u32::from_le_bytes(len_bytes) as usize;
+            check_ciphertext_len(ciphertext_len, DEFAULT_CHUNK_SIZE, chunk_index)?;
 
             // 读取密文
             let mut ciphertext = vec![0u8; ciphertext_len];
@@ -427,93 +635,27 @@ impl EncryptionService {
             // 🔥 更新进度
             processed_bytes += plaintext.len() as u64;
             progress_callback(processed_bytes, original_size);
+
+            chunk_index += 1;
         }
 
         if is_cancelled() {
             return Err(anyhow!("Decryption cancelled"));
         }
+        verify_decrypted_size(processed_bytes, original_size, chunk_index, total_chunks)?;
         output_file.flush()?;
 
-        Ok(original_size)
+        Ok(processed_bytes)
     }
 
     /// 解密文件
     pub fn decrypt_file(&self, input_path: &Path, output_path: &Path) -> Result<u64> {
-        let mut input_file = BufReader::new(std::fs::File::open(input_path)?);
-
-        // 读取魔数
-        let mut magic = [0u8; 6];
-        input_file.read_exact(&mut magic)?;
-
-        if &magic != MAGIC_V1 {
-            return Err(anyhow!("Invalid encrypted file format"));
-        }
-
-        self.decrypt_file_chunked(input_file, output_path)
-    }
-
-    /// 解密分块加密文件
-    fn decrypt_file_chunked<R: Read>(&self, mut reader: R, output_path: &Path) -> Result<u64> {
-        // 读取算法
-        let mut algo = [0u8; 1];
-        reader.read_exact(&mut algo)?;
-
-        // 读取主 Nonce
-        let mut master_nonce = [0u8; 12];
-        reader.read_exact(&mut master_nonce)?;
-
-        // 读取原始文件大小
-        let mut size_bytes = [0u8; 8];
-        reader.read_exact(&mut size_bytes)?;
-        let original_size = u64::from_le_bytes(size_bytes);
-
-        // 读取块数量
-        let mut chunk_count_bytes = [0u8; 4];
-        reader.read_exact(&mut chunk_count_bytes)?;
-        let total_chunks = u32::from_le_bytes(chunk_count_bytes);
-
-        let mut output_file = BufWriter::new(std::fs::File::create(output_path)?);
-        let cipher = Aes256Gcm::new_from_slice(&self.master_key)
-            .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
-
-        // 分块解密
-        for chunk_index in 0..total_chunks {
-            // 读取块 Nonce
-            let mut chunk_nonce = [0u8; 12];
-            reader.read_exact(&mut chunk_nonce)?;
-
-            // 读取密文长度
-            let mut len_bytes = [0u8; 4];
-            reader.read_exact(&mut len_bytes)?;
-            let ciphertext_len = u32::from_le_bytes(len_bytes) as usize;
-
-            // 读取密文
-            let mut ciphertext = vec![0u8; ciphertext_len];
-            reader.read_exact(&mut ciphertext)?;
-
-            // 解密
-            let nonce = Nonce::from_slice(&chunk_nonce);
-            let plaintext = cipher
-                .decrypt(nonce, ciphertext.as_ref())
-                .map_err(|e| anyhow!("Chunk {} decryption failed: {}", chunk_index, e))?;
-
-            output_file.write_all(&plaintext)?;
-        }
-
-        output_file.flush()?;
-
-        Ok(original_size)
+        self.decrypt_file_with_progress_cancellable(input_path, output_path, |_, _| {}, || false)
     }
 
     /// 派生块 Nonce
     fn derive_chunk_nonce(master_nonce: &[u8; 12], chunk_index: u32) -> [u8; 12] {
-        let mut chunk_nonce = *master_nonce;
-        let index_bytes = chunk_index.to_le_bytes();
-        // XOR 最后 4 字节
-        for i in 0..4 {
-            chunk_nonce[8 + i] ^= index_bytes[i];
-        }
-        chunk_nonce
+        derive_chunk_nonce(master_nonce, chunk_index)
     }
 
     /// 检查文件是否为加密文件
@@ -709,13 +851,7 @@ impl StreamingEncryptionService {
 
     /// 派生块 Nonce（确保每块 Nonce 唯一）
     fn derive_chunk_nonce(master_nonce: &[u8; 12], chunk_index: u32) -> [u8; 12] {
-        let mut chunk_nonce = *master_nonce;
-        let index_bytes = chunk_index.to_le_bytes();
-        // XOR 最后 4 字节
-        for i in 0..4 {
-            chunk_nonce[8 + i] ^= index_bytes[i];
-        }
-        chunk_nonce
+        derive_chunk_nonce(master_nonce, chunk_index)
     }
 
     /// 流式加密大文件（异步）
@@ -724,82 +860,8 @@ impl StreamingEncryptionService {
         input_path: &Path,
         output_path: &Path,
     ) -> Result<EncryptionMetadata> {
-        use tokio::fs::File;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
-
-        let input_file = File::open(input_path).await?;
-        let file_size = input_file.metadata().await?.len();
-        let total_chunks = (file_size as usize).div_ceil(self.chunk_size) as u32;
-
-        let output_file = File::create(output_path).await?;
-        let mut writer = BufWriter::new(output_file);
-
-        // 生成主 Nonce
-        let master_nonce = Self::generate_nonce();
-
-        // 写入文件头（v2 格式）
-        writer.write_all(MAGIC_V1).await?;
-        writer.write_all(&[self.algorithm as u8]).await?;
-        writer.write_all(&master_nonce).await?;
-        writer.write_all(&file_size.to_le_bytes()).await?;
-        writer.write_all(&total_chunks.to_le_bytes()).await?;
-
-        // 分块加密
-        let mut reader = BufReader::with_capacity(self.chunk_size, input_file);
-        let mut buffer = vec![0u8; self.chunk_size];
-        let mut chunk_index: u32 = 0;
-
-        loop {
-            let bytes_read = reader.read(&mut buffer).await?;
-            if bytes_read == 0 {
-                break;
-            }
-
-            // 派生块 Nonce
-            let chunk_nonce = Self::derive_chunk_nonce(&master_nonce, chunk_index);
-
-            // 加密当前块
-            let ciphertext = match self.algorithm {
-                EncryptionAlgorithm::Aes256Gcm => {
-                    let cipher = Aes256Gcm::new_from_slice(&self.master_key)
-                        .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
-                    let nonce = Nonce::from_slice(&chunk_nonce);
-                    cipher
-                        .encrypt(nonce, &buffer[..bytes_read])
-                        .map_err(|e| anyhow!("Chunk {} encryption failed: {}", chunk_index, e))?
-                }
-                EncryptionAlgorithm::ChaCha20Poly1305 => {
-                    use chacha20poly1305::{ChaCha20Poly1305, KeyInit as ChaChaKeyInit};
-                    let cipher = ChaCha20Poly1305::new_from_slice(&self.master_key)
-                        .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
-                    let nonce = chacha20poly1305::Nonce::from_slice(&chunk_nonce);
-                    cipher
-                        .encrypt(nonce, &buffer[..bytes_read])
-                        .map_err(|e| anyhow!("Chunk {} encryption failed: {}", chunk_index, e))?
-                }
-            };
-
-            // 写入块 Nonce 和密文长度和密文
-            writer.write_all(&chunk_nonce).await?;
-            writer
-                .write_all(&(ciphertext.len() as u32).to_le_bytes())
-                .await?;
-            writer.write_all(&ciphertext).await?;
-
-            chunk_index += 1;
-        }
-
-        writer.flush().await?;
-
-        let encrypted_size = tokio::fs::metadata(output_path).await?.len();
-
-        Ok(EncryptionMetadata {
-            original_size: file_size,
-            encrypted_size,
-            nonce: BASE64.encode(master_nonce),
-            algorithm: self.algorithm,
-            version: 1,
-        })
+        self.encrypt_file_streaming_with_progress(input_path, output_path, |_, _| {})
+            .await
     }
 
     /// 流式解密大文件（异步）
@@ -808,83 +870,8 @@ impl StreamingEncryptionService {
         input_path: &Path,
         output_path: &Path,
     ) -> Result<u64> {
-        use tokio::fs::File;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
-
-        let input_file = File::open(input_path).await?;
-        let mut reader = BufReader::new(input_file);
-
-        // 读取魔数
-        let mut magic = [0u8; 6];
-        reader.read_exact(&mut magic).await?;
-
-        if &magic != MAGIC_V1 {
-            return Err(anyhow!("Invalid encrypted file format"));
-        }
-
-        // 读取算法
-        let mut algo = [0u8; 1];
-        reader.read_exact(&mut algo).await?;
-
-        // 读取主 Nonce
-        let mut master_nonce = [0u8; 12];
-        reader.read_exact(&mut master_nonce).await?;
-
-        // 读取原始文件大小
-        let mut size_bytes = [0u8; 8];
-        reader.read_exact(&mut size_bytes).await?;
-        let original_size = u64::from_le_bytes(size_bytes);
-
-        // 读取块数量
-        let mut chunk_count_bytes = [0u8; 4];
-        reader.read_exact(&mut chunk_count_bytes).await?;
-        let total_chunks = u32::from_le_bytes(chunk_count_bytes);
-
-        let output_file = File::create(output_path).await?;
-        let mut writer = BufWriter::new(output_file);
-
-        // 分块解密
-        for chunk_index in 0..total_chunks {
-            // 读取块 Nonce
-            let mut chunk_nonce = [0u8; 12];
-            reader.read_exact(&mut chunk_nonce).await?;
-
-            // 读取密文长度
-            let mut len_bytes = [0u8; 4];
-            reader.read_exact(&mut len_bytes).await?;
-            let ciphertext_len = u32::from_le_bytes(len_bytes) as usize;
-
-            // 读取密文
-            let mut ciphertext = vec![0u8; ciphertext_len];
-            reader.read_exact(&mut ciphertext).await?;
-
-            // 解密
-            let plaintext = match self.algorithm {
-                EncryptionAlgorithm::Aes256Gcm => {
-                    let cipher = Aes256Gcm::new_from_slice(&self.master_key)
-                        .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
-                    let nonce = Nonce::from_slice(&chunk_nonce);
-                    cipher
-                        .decrypt(nonce, ciphertext.as_ref())
-                        .map_err(|e| anyhow!("Chunk {} decryption failed: {}", chunk_index, e))?
-                }
-                EncryptionAlgorithm::ChaCha20Poly1305 => {
-                    use chacha20poly1305::{ChaCha20Poly1305, KeyInit as ChaChaKeyInit};
-                    let cipher = ChaCha20Poly1305::new_from_slice(&self.master_key)
-                        .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
-                    let nonce = chacha20poly1305::Nonce::from_slice(&chunk_nonce);
-                    cipher
-                        .decrypt(nonce, ciphertext.as_ref())
-                        .map_err(|e| anyhow!("Chunk {} decryption failed: {}", chunk_index, e))?
-                }
-            };
-
-            writer.write_all(&plaintext).await?;
-        }
-
-        writer.flush().await?;
-
-        Ok(original_size)
+        self.decrypt_file_streaming_with_progress(input_path, output_path, |_, _| {})
+            .await
     }
 
     /// 流式加密大文件（异步，带进度回调）
@@ -898,79 +885,96 @@ impl StreamingEncryptionService {
         F: Fn(u64, u64) + Send + Sync,
     {
         use tokio::fs::File;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 
         let input_file = File::open(input_path).await?;
         let file_size = input_file.metadata().await?.len();
         let total_chunks = (file_size as usize).div_ceil(self.chunk_size) as u32;
 
         let output_file = File::create(output_path).await?;
-        let mut writer = BufWriter::new(output_file);
 
-        // 生成主 Nonce
-        let master_nonce = Self::generate_nonce();
+        // writer 移进 async 块，块结束即关闭文件；失败时删除半成品，Windows 上才能删除
+        let written: Result<[u8; 12]> = async move {
+            let mut writer = BufWriter::new(output_file);
 
-        // 写入文件头
-        writer.write_all(MAGIC_V1).await?;
-        writer.write_all(&[self.algorithm as u8]).await?;
-        writer.write_all(&master_nonce).await?;
-        writer.write_all(&file_size.to_le_bytes()).await?;
-        writer.write_all(&total_chunks.to_le_bytes()).await?;
+            // 生成主 Nonce
+            let master_nonce = Self::generate_nonce();
 
-        // 分块加密
-        let mut reader = BufReader::with_capacity(self.chunk_size, input_file);
-        let mut buffer = vec![0u8; self.chunk_size];
-        let mut chunk_index: u32 = 0;
-        let mut processed_bytes: u64 = 0;
+            // 写入文件头
+            writer.write_all(MAGIC_V1).await?;
+            writer.write_all(&[self.algorithm as u8]).await?;
+            writer.write_all(&master_nonce).await?;
+            writer.write_all(&file_size.to_le_bytes()).await?;
+            writer.write_all(&total_chunks.to_le_bytes()).await?;
 
-        // 初始进度回调
-        progress_callback(0, file_size);
+            // 分块加密（take 保证源文件在加密期间增长时也只读开始时的大小；
+            // read_full_async 保证每块读满，块大小规整）
+            let mut reader = input_file.take(file_size);
+            let mut buffer = vec![0u8; self.chunk_size];
+            let mut chunk_index: u32 = 0;
+            let mut processed_bytes: u64 = 0;
 
-        loop {
-            let bytes_read = reader.read(&mut buffer).await?;
-            if bytes_read == 0 {
-                break;
+            // 初始进度回调
+            progress_callback(0, file_size);
+
+            loop {
+                let bytes_read = read_full_async(&mut reader, &mut buffer).await?;
+                if bytes_read == 0 {
+                    break;
+                }
+
+                // 派生块 Nonce
+                let chunk_nonce = Self::derive_chunk_nonce(&master_nonce, chunk_index);
+
+                // 加密当前块
+                let ciphertext = match self.algorithm {
+                    EncryptionAlgorithm::Aes256Gcm => {
+                        let cipher = Aes256Gcm::new_from_slice(&self.master_key)
+                            .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
+                        let nonce = Nonce::from_slice(&chunk_nonce);
+                        cipher.encrypt(nonce, &buffer[..bytes_read]).map_err(|e| {
+                            anyhow!("Chunk {} encryption failed: {}", chunk_index, e)
+                        })?
+                    }
+                    EncryptionAlgorithm::ChaCha20Poly1305 => {
+                        use chacha20poly1305::{ChaCha20Poly1305, KeyInit as ChaChaKeyInit};
+                        let cipher = ChaCha20Poly1305::new_from_slice(&self.master_key)
+                            .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
+                        let nonce = chacha20poly1305::Nonce::from_slice(&chunk_nonce);
+                        cipher.encrypt(nonce, &buffer[..bytes_read]).map_err(|e| {
+                            anyhow!("Chunk {} encryption failed: {}", chunk_index, e)
+                        })?
+                    }
+                };
+
+                // 写入块 Nonce 和密文长度和密文
+                writer.write_all(&chunk_nonce).await?;
+                writer
+                    .write_all(&(ciphertext.len() as u32).to_le_bytes())
+                    .await?;
+                writer.write_all(&ciphertext).await?;
+
+                // 🔥 更新进度
+                processed_bytes += bytes_read as u64;
+                progress_callback(processed_bytes, file_size);
+
+                chunk_index += 1;
             }
 
-            // 派生块 Nonce
-            let chunk_nonce = Self::derive_chunk_nonce(&master_nonce, chunk_index);
+            verify_encrypted_input_size(processed_bytes, file_size)?;
 
-            // 加密当前块
-            let ciphertext = match self.algorithm {
-                EncryptionAlgorithm::Aes256Gcm => {
-                    let cipher = Aes256Gcm::new_from_slice(&self.master_key)
-                        .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
-                    let nonce = Nonce::from_slice(&chunk_nonce);
-                    cipher
-                        .encrypt(nonce, &buffer[..bytes_read])
-                        .map_err(|e| anyhow!("Chunk {} encryption failed: {}", chunk_index, e))?
-                }
-                EncryptionAlgorithm::ChaCha20Poly1305 => {
-                    use chacha20poly1305::{ChaCha20Poly1305, KeyInit as ChaChaKeyInit};
-                    let cipher = ChaCha20Poly1305::new_from_slice(&self.master_key)
-                        .map_err(|e| anyhow!("Failed to create cipher: {}", e))?;
-                    let nonce = chacha20poly1305::Nonce::from_slice(&chunk_nonce);
-                    cipher
-                        .encrypt(nonce, &buffer[..bytes_read])
-                        .map_err(|e| anyhow!("Chunk {} encryption failed: {}", chunk_index, e))?
-                }
-            };
-
-            // 写入块 Nonce 和密文长度和密文
-            writer.write_all(&chunk_nonce).await?;
-            writer
-                .write_all(&(ciphertext.len() as u32).to_le_bytes())
-                .await?;
-            writer.write_all(&ciphertext).await?;
-
-            // 🔥 更新进度
-            processed_bytes += bytes_read as u64;
-            progress_callback(processed_bytes, file_size);
-
-            chunk_index += 1;
+            writer.flush().await?;
+            Ok(master_nonce)
         }
+        .await;
 
-        writer.flush().await?;
+        let master_nonce = match written {
+            Ok(nonce) => nonce,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(output_path).await;
+                return Err(e);
+            }
+        };
 
         let encrypted_size = tokio::fs::metadata(output_path).await?.len();
 
@@ -1033,16 +1037,24 @@ impl StreamingEncryptionService {
         // 初始进度回调
         progress_callback(0, original_size);
 
-        // 分块解密
-        for chunk_index in 0..total_chunks {
+        // 分块解密：读到 EOF 为止，不信任文件头的 total_chunks（见 read_chunk_nonce）
+        let mut chunk_index: u32 = 0;
+        loop {
             // 读取块 Nonce
             let mut chunk_nonce = [0u8; 12];
-            reader.read_exact(&mut chunk_nonce).await?;
+            if !read_chunk_nonce_async(&mut reader, &mut chunk_nonce, chunk_index).await? {
+                break;
+            }
 
             // 读取密文长度
             let mut len_bytes = [0u8; 4];
             reader.read_exact(&mut len_bytes).await?;
             let ciphertext_len = u32::from_le_bytes(len_bytes) as usize;
+            check_ciphertext_len(
+                ciphertext_len,
+                self.chunk_size.max(DEFAULT_CHUNK_SIZE),
+                chunk_index,
+            )?;
 
             // 读取密文
             let mut ciphertext = vec![0u8; ciphertext_len];
@@ -1074,11 +1086,14 @@ impl StreamingEncryptionService {
             // 🔥 更新进度
             processed_bytes += plaintext.len() as u64;
             progress_callback(processed_bytes, original_size);
+
+            chunk_index += 1;
         }
 
+        verify_decrypted_size(processed_bytes, original_size, chunk_index, total_chunks)?;
         writer.flush().await?;
 
-        Ok(original_size)
+        Ok(processed_bytes)
     }
 }
 
@@ -1874,6 +1889,312 @@ mod tests {
         let decrypted = std::fs::read(&decrypted_path).unwrap();
         assert_eq!(test_data, decrypted);
         assert_eq!(original_size, test_data.len() as u64);
+    }
+
+    // ==================== short read / 文件头一致性 ====================
+
+    /// 文件头长度：magic(6) + algorithm(1) + master_nonce(12) + original_size(8) + total_chunks(4)
+    const HEADER_LEN: u64 = 31;
+    /// 每块固定开销：nonce(12) + len(4) + tag(16)
+    const CHUNK_OVERHEAD: u64 = 32;
+
+    /// 每次 read 最多只返回请求量的 1/3，并在第一次调用时返回 Interrupted，模拟网络挂载卷
+    struct ShortReader<R> {
+        inner: R,
+        interrupted_once: bool,
+    }
+
+    impl<R: Read> Read for ShortReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted_once {
+                self.interrupted_once = true;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let n = (buf.len() / 3).max(1);
+            self.inner.read(&mut buf[..n])
+        }
+    }
+
+    /// 按指定的明文切分手工写出加密文件，用来构造历史 short read 产生的「块不规整」文件
+    fn write_irregular_encrypted_file(
+        key: &[u8; 32],
+        path: &Path,
+        data: &[u8],
+        splits: &[usize],
+        header_original_size: u64,
+        header_total_chunks: u32,
+    ) {
+        let cipher = Aes256Gcm::new_from_slice(key).unwrap();
+        let master_nonce = EncryptionService::generate_nonce();
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC_V1);
+        out.push(EncryptionAlgorithm::Aes256Gcm as u8);
+        out.extend_from_slice(&master_nonce);
+        out.extend_from_slice(&header_original_size.to_le_bytes());
+        out.extend_from_slice(&header_total_chunks.to_le_bytes());
+
+        let mut offset = 0;
+        for (i, len) in splits.iter().enumerate() {
+            let chunk_nonce = EncryptionService::derive_chunk_nonce(&master_nonce, i as u32);
+            let ciphertext = cipher
+                .encrypt(Nonce::from_slice(&chunk_nonce), &data[offset..offset + len])
+                .unwrap();
+            out.extend_from_slice(&chunk_nonce);
+            out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+            out.extend_from_slice(&ciphertext);
+            offset += len;
+        }
+        assert_eq!(offset, data.len());
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn test_short_read_source_still_produces_regular_chunks() {
+        let dir = tempdir().unwrap();
+        let encrypted_path = dir.path().join("short_read.dat");
+        let decrypted_path = dir.path().join("short_read.out");
+        let data: Vec<u8> = (0..DEFAULT_CHUNK_SIZE + 1000)
+            .map(|i| (i % 251) as u8)
+            .collect();
+
+        let service = EncryptionService::new(
+            EncryptionService::generate_master_key(),
+            EncryptionAlgorithm::Aes256Gcm,
+        );
+        let reader = ShortReader {
+            inner: std::io::Cursor::new(data.clone()),
+            interrupted_once: false,
+        };
+        service
+            .encrypt_reader_chunked(reader, data.len() as u64, &encrypted_path, |_, _| {})
+            .unwrap();
+
+        // 块大小规整：总大小满足 头 + 块数 × 固定开销 + 明文，且块 0 读满了 DEFAULT_CHUNK_SIZE
+        let encrypted = std::fs::read(&encrypted_path).unwrap();
+        assert_eq!(
+            encrypted.len() as u64,
+            HEADER_LEN + 2 * CHUNK_OVERHEAD + data.len() as u64
+        );
+        let chunk0_len = u32::from_le_bytes(encrypted[43..47].try_into().unwrap());
+        assert_eq!(chunk0_len as usize, DEFAULT_CHUNK_SIZE + 16);
+
+        service
+            .decrypt_file(&encrypted_path, &decrypted_path)
+            .unwrap();
+        assert_eq!(std::fs::read(&decrypted_path).unwrap(), data);
+    }
+
+    #[test]
+    fn test_encrypt_rejects_source_shorter_than_declared_size() {
+        let dir = tempdir().unwrap();
+        let encrypted_path = dir.path().join("shrunk.dat");
+        let service = EncryptionService::new(
+            EncryptionService::generate_master_key(),
+            EncryptionAlgorithm::Aes256Gcm,
+        );
+
+        let err = service
+            .encrypt_reader_chunked(
+                std::io::Cursor::new(vec![1u8; 100]),
+                200,
+                &encrypted_path,
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("changed during encryption"),
+            "{err}"
+        );
+        // 失败时不能遗留半成品
+        assert!(!encrypted_path.exists());
+    }
+
+    #[test]
+    fn test_chunked_header_records_actual_algorithm() {
+        let dir = tempdir().unwrap();
+        let input_path = dir.path().join("plain.txt");
+        let encrypted_path = dir.path().join("algo.dat");
+        let decrypted_path = dir.path().join("algo.out");
+        std::fs::write(&input_path, b"header must match the real cipher").unwrap();
+
+        // 配置为 ChaCha20 时，分块加密实际仍用 AES-256-GCM，头部必须如实写 AES
+        let service = EncryptionService::new(
+            EncryptionService::generate_master_key(),
+            EncryptionAlgorithm::ChaCha20Poly1305,
+        );
+        let metadata = service
+            .encrypt_file_chunked(&input_path, &encrypted_path)
+            .unwrap();
+
+        assert_eq!(metadata.algorithm, EncryptionAlgorithm::Aes256Gcm);
+        let encrypted = std::fs::read(&encrypted_path).unwrap();
+        assert_eq!(encrypted[6], EncryptionAlgorithm::Aes256Gcm as u8);
+
+        service
+            .decrypt_file(&encrypted_path, &decrypted_path)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&decrypted_path).unwrap(),
+            b"header must match the real cipher"
+        );
+    }
+
+    #[test]
+    fn test_decrypt_recovers_legacy_irregular_chunks() {
+        let dir = tempdir().unwrap();
+        let encrypted_path = dir.path().join("legacy.dat");
+        let decrypted_path = dir.path().join("legacy.out");
+        let key = EncryptionService::generate_master_key();
+        let data: Vec<u8> = (0..3000).map(|i| (i % 97) as u8).collect();
+
+        // 历史 short read：头部声明 2 块，实际写了 3 块。旧逻辑只解前 2 块，静默丢掉尾部 1500 字节
+        write_irregular_encrypted_file(&key, &encrypted_path, &data, &[1000, 500, 1500], 3000, 2);
+
+        let service = EncryptionService::new(key, EncryptionAlgorithm::Aes256Gcm);
+        let size = service
+            .decrypt_file(&encrypted_path, &decrypted_path)
+            .unwrap();
+        assert_eq!(size, 3000);
+        assert_eq!(std::fs::read(&decrypted_path).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn test_streaming_decrypt_recovers_legacy_irregular_chunks() {
+        let dir = tempdir().unwrap();
+        let encrypted_path = dir.path().join("legacy_stream.dat");
+        let decrypted_path = dir.path().join("legacy_stream.out");
+        let key = EncryptionService::generate_master_key();
+        let data: Vec<u8> = (0..3000).map(|i| (i % 89) as u8).collect();
+        write_irregular_encrypted_file(&key, &encrypted_path, &data, &[1000, 500, 1500], 3000, 2);
+
+        let service = StreamingEncryptionService::new(key, EncryptionAlgorithm::Aes256Gcm);
+        let size = service
+            .decrypt_file_streaming(&encrypted_path, &decrypted_path)
+            .await
+            .unwrap();
+        assert_eq!(size, 3000);
+        assert_eq!(std::fs::read(&decrypted_path).unwrap(), data);
+    }
+
+    #[test]
+    fn test_decrypt_rejects_size_mismatch() {
+        let dir = tempdir().unwrap();
+        let encrypted_path = dir.path().join("mismatch.dat");
+        let decrypted_path = dir.path().join("mismatch.out");
+        let key = EncryptionService::generate_master_key();
+        let data = vec![7u8; 3000];
+        write_irregular_encrypted_file(&key, &encrypted_path, &data, &[1000, 2000], 3001, 2);
+
+        let service = EncryptionService::new(key, EncryptionAlgorithm::Aes256Gcm);
+        let err = service
+            .decrypt_file(&encrypted_path, &decrypted_path)
+            .unwrap_err();
+        assert!(err.to_string().contains("got only"), "{err}");
+    }
+
+    #[test]
+    fn test_decrypt_keeps_data_from_source_that_grew_during_legacy_encryption() {
+        let dir = tempdir().unwrap();
+        let encrypted_path = dir.path().join("grown.dat");
+        let decrypted_path = dir.path().join("grown.out");
+        let key = EncryptionService::generate_master_key();
+        let data: Vec<u8> = (0..3000).map(|i| (i % 83) as u8).collect();
+
+        // 旧版加密不限制读取量：开始时 2000 字节（头部 1 块），加密期间增长到 3000 字节
+        write_irregular_encrypted_file(&key, &encrypted_path, &data, &[1000, 2000], 2000, 1);
+
+        let service = EncryptionService::new(key, EncryptionAlgorithm::Aes256Gcm);
+        let size = service
+            .decrypt_file(&encrypted_path, &decrypted_path)
+            .unwrap();
+        assert_eq!(size, 3000);
+        assert_eq!(std::fs::read(&decrypted_path).unwrap(), data);
+    }
+
+    #[test]
+    fn test_decrypt_rejects_oversized_chunk_length() {
+        let dir = tempdir().unwrap();
+        let input_path = dir.path().join("plain.bin");
+        let encrypted_path = dir.path().join("oversized.dat");
+        let decrypted_path = dir.path().join("oversized.out");
+        std::fs::write(&input_path, vec![5u8; 1024]).unwrap();
+
+        let service = EncryptionService::new(
+            EncryptionService::generate_master_key(),
+            EncryptionAlgorithm::Aes256Gcm,
+        );
+        service
+            .encrypt_file_chunked(&input_path, &encrypted_path)
+            .unwrap();
+        // 声明块之后的垃圾数据：被当成块头时长度字段接近 4GiB，不能据此分配内存
+        let mut encrypted = std::fs::read(&encrypted_path).unwrap();
+        encrypted.extend_from_slice(&[0u8; 12]);
+        encrypted.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        std::fs::write(&encrypted_path, encrypted).unwrap();
+
+        let err = service
+            .decrypt_file(&encrypted_path, &decrypted_path)
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
+    }
+
+    #[test]
+    fn test_decrypt_rejects_truncated_chunk_header() {
+        let dir = tempdir().unwrap();
+        let input_path = dir.path().join("plain.bin");
+        let encrypted_path = dir.path().join("trailing.dat");
+        let decrypted_path = dir.path().join("trailing.out");
+        std::fs::write(&input_path, vec![3u8; 4096]).unwrap();
+
+        let service = EncryptionService::new(
+            EncryptionService::generate_master_key(),
+            EncryptionAlgorithm::Aes256Gcm,
+        );
+        service
+            .encrypt_file_chunked(&input_path, &encrypted_path)
+            .unwrap();
+        // 块边界之后残留半个块头
+        let mut encrypted = std::fs::read(&encrypted_path).unwrap();
+        encrypted.extend_from_slice(&[0u8; 5]);
+        std::fs::write(&encrypted_path, encrypted).unwrap();
+
+        let err = service
+            .decrypt_file(&encrypted_path, &decrypted_path)
+            .unwrap_err();
+        assert!(err.to_string().contains("header truncated"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_read_full_async_fills_buffer_across_short_reads() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct ShortAsyncReader(std::io::Cursor<Vec<u8>>);
+
+        impl AsyncRead for ShortAsyncReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let n = (buf.remaining() / 3).max(1);
+                let mut tmp = vec![0u8; n];
+                let read = self.0.read(&mut tmp)?;
+                buf.put_slice(&tmp[..read]);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let data: Vec<u8> = (0..1000).map(|i| i as u8).collect();
+        let mut reader = ShortAsyncReader(std::io::Cursor::new(data.clone()));
+
+        let mut buf = vec![0u8; 600];
+        assert_eq!(read_full_async(&mut reader, &mut buf).await.unwrap(), 600);
+        assert_eq!(buf, data[..600]);
+        assert_eq!(read_full_async(&mut reader, &mut buf).await.unwrap(), 400);
+        assert_eq!(buf[..400], data[600..]);
+        assert_eq!(read_full_async(&mut reader, &mut buf).await.unwrap(), 0);
     }
 }
 

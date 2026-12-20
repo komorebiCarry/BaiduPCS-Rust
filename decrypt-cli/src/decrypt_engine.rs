@@ -39,6 +39,9 @@ impl DecryptEngine {
     ///
     /// 根据文件头中的 algorithm 字段自动选择解密算法。
     ///
+    /// 后端同步加密（上传 / 自动备份）曾经把配置的算法写进文件头，实际却固定用 AES-256-GCM 加密。
+    /// 所以文件头标记为 ChaCha20 且解密失败时，再按 AES-256-GCM 重试一次。
+    ///
     /// # Arguments
     /// * `input` - 输入文件路径（加密文件）
     /// * `output` - 输出文件路径（解密后的文件）
@@ -53,6 +56,51 @@ impl DecryptEngine {
         output: &Path,
         key: &EncryptionKeyInfo,
     ) -> Result<(), DecryptError> {
+        // 解码密钥
+        let key_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&key.master_key)
+            .map_err(|e| DecryptError::KeyDecodeError(format!("Base64 解码失败: {}", e)))?;
+
+        if key_bytes.len() != 32 {
+            return Err(DecryptError::KeyDecodeError(format!(
+                "密钥长度错误: 期望 32 字节，实际 {} 字节",
+                key_bytes.len()
+            )));
+        }
+
+        match self.decrypt_file_as(input, output, &key_bytes, None) {
+            // 只在解密失败的路径上重读文件头；重读本身失败时不回退，保留原始的 DecryptionFailed，
+            // 否则一次偶发的 I/O 错误会让多密钥尝试提前终止
+            Err(DecryptError::DecryptionFailed(msg))
+                if matches!(
+                    FileHeaderParser::parse_from_path(input),
+                    Ok(header) if header.algorithm == EncryptionAlgorithm::ChaCha20Poly1305
+                ) =>
+            {
+                // AES 也失败时返回原始错误，保持「密钥不匹配」的语义，便于多密钥尝试继续
+                self.decrypt_file_as(
+                    input,
+                    output,
+                    &key_bytes,
+                    Some(EncryptionAlgorithm::Aes256Gcm),
+                )
+                .map_err(|e| match e {
+                    DecryptError::DecryptionFailed(_) => DecryptError::DecryptionFailed(msg),
+                    other => other,
+                })
+            }
+            result => result,
+        }
+    }
+
+    /// 按指定算法解密单个文件；`algorithm` 为 `None` 时使用文件头中的算法
+    fn decrypt_file_as(
+        &self,
+        input: &Path,
+        output: &Path,
+        key_bytes: &[u8],
+        algorithm: Option<EncryptionAlgorithm>,
+    ) -> Result<(), DecryptError> {
         // 打开输入文件
         let file = File::open(input)?;
         let mut reader = BufReader::new(file);
@@ -65,18 +113,6 @@ impl DecryptEngine {
             return Err(DecryptError::InvalidFormat(
                 "文件魔数不匹配".to_string(),
             ));
-        }
-
-        // 解码密钥
-        let key_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&key.master_key)
-            .map_err(|e| DecryptError::KeyDecodeError(format!("Base64 解码失败: {}", e)))?;
-
-        if key_bytes.len() != 32 {
-            return Err(DecryptError::KeyDecodeError(format!(
-                "密钥长度错误: 期望 32 字节，实际 {} 字节",
-                key_bytes.len()
-            )));
         }
 
         // 创建输出目录（如果不存在）
@@ -94,13 +130,31 @@ impl DecryptEngine {
         let chunk_reader = ChunkReader::new(reader, header.total_chunks);
 
         // 根据算法选择解密方式
-        match header.algorithm {
+        let written = match algorithm.unwrap_or(header.algorithm) {
             EncryptionAlgorithm::Aes256Gcm => {
-                self.decrypt_chunks_aes(&key_bytes, chunk_reader, &mut writer)?;
+                self.decrypt_chunks_aes(key_bytes, chunk_reader, &mut writer)?
             }
             EncryptionAlgorithm::ChaCha20Poly1305 => {
-                self.decrypt_chunks_chacha(&key_bytes, chunk_reader, &mut writer)?;
+                self.decrypt_chunks_chacha(key_bytes, chunk_reader, &mut writer)?
             }
+        };
+
+        // ChunkReader 会读到 EOF（可能多于头部声明的块数）。
+        // 少于原始大小说明数据缺失；多于原始大小是旧版加密时源文件仍在增长，
+        // 多出的块同样通过了 AEAD 校验，属于真实数据，全部保留
+        if written < header.original_size {
+            return Err(DecryptError::CorruptedFile(format!(
+                "解密后大小不足: 文件头记录 {} 字节，实际只有 {} 字节",
+                header.original_size, written
+            )));
+        }
+        if written > header.original_size {
+            eprintln!(
+                "警告: {} 解密出 {} 字节，多于文件头记录的 {} 字节（加密时源文件仍在增长），已全部保留",
+                input.display(),
+                written,
+                header.original_size
+            );
         }
 
         writer.flush()?;
@@ -113,7 +167,7 @@ impl DecryptEngine {
         key_bytes: &[u8],
         chunk_reader: ChunkReader<R>,
         writer: &mut W,
-    ) -> Result<(), DecryptError> {
+    ) -> Result<u64, DecryptError> {
         let key: [u8; 32] = key_bytes
             .try_into()
             .map_err(|_| DecryptError::KeyDecodeError("密钥长度错误".to_string()))?;
@@ -121,6 +175,7 @@ impl DecryptEngine {
         let cipher = Aes256Gcm::new_from_slice(&key)
             .map_err(|e| DecryptError::KeyDecodeError(format!("创建 AES 密码器失败: {}", e)))?;
 
+        let mut written: u64 = 0;
         for (chunk_index, chunk_result) in chunk_reader.enumerate() {
             let chunk = chunk_result?;
             let nonce = AesNonce::from_slice(&chunk.nonce);
@@ -135,9 +190,10 @@ impl DecryptEngine {
                 })?;
 
             writer.write_all(&plaintext)?;
+            written += plaintext.len() as u64;
         }
 
-        Ok(())
+        Ok(written)
     }
 
     /// 使用 ChaCha20-Poly1305 解密分块
@@ -146,7 +202,7 @@ impl DecryptEngine {
         key_bytes: &[u8],
         chunk_reader: ChunkReader<R>,
         writer: &mut W,
-    ) -> Result<(), DecryptError> {
+    ) -> Result<u64, DecryptError> {
         let key: [u8; 32] = key_bytes
             .try_into()
             .map_err(|_| DecryptError::KeyDecodeError("密钥长度错误".to_string()))?;
@@ -155,6 +211,7 @@ impl DecryptEngine {
             DecryptError::KeyDecodeError(format!("创建 ChaCha20 密码器失败: {}", e))
         })?;
 
+        let mut written: u64 = 0;
         for (chunk_index, chunk_result) in chunk_reader.enumerate() {
             let chunk = chunk_result?;
             let nonce = ChaChaPolyNonce::from_slice(&chunk.nonce);
@@ -169,9 +226,10 @@ impl DecryptEngine {
                 })?;
 
             writer.write_all(&plaintext)?;
+            written += plaintext.len() as u64;
         }
 
-        Ok(())
+        Ok(written)
     }
 
     /// 尝试使用多个密钥解密文件
@@ -625,6 +683,175 @@ mod tests {
 
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), DecryptError::DecryptionFailed(_)));
+    }
+
+    /// 按指定切分手工写出加密文件：头部算法、原始大小、块数都可以与实际数据不一致
+    fn create_irregular_encrypted_file(
+        path: &Path,
+        plaintext: &[u8],
+        key: &[u8; 32],
+        header_algorithm: EncryptionAlgorithm,
+        data_algorithm: EncryptionAlgorithm,
+        splits: &[usize],
+        header_original_size: u64,
+        header_total_chunks: u32,
+    ) {
+        let master_nonce = [0x21u8; 12];
+        let mut out = Vec::new();
+        out.extend_from_slice(&FILE_MAGIC);
+        out.push(header_algorithm.to_byte());
+        out.extend_from_slice(&master_nonce);
+        out.extend_from_slice(&header_original_size.to_le_bytes());
+        out.extend_from_slice(&header_total_chunks.to_le_bytes());
+
+        let mut offset = 0;
+        for (i, len) in splits.iter().enumerate() {
+            let chunk_nonce = crate::file_parser::derive_chunk_nonce(&master_nonce, i as u32);
+            let chunk = &plaintext[offset..offset + len];
+            let ciphertext = match data_algorithm {
+                EncryptionAlgorithm::Aes256Gcm => encrypt_aes_gcm(chunk, key, &chunk_nonce),
+                EncryptionAlgorithm::ChaCha20Poly1305 => {
+                    encrypt_chacha20_poly1305(chunk, key, &chunk_nonce)
+                }
+            }
+            .unwrap();
+            out.extend_from_slice(&chunk_nonce);
+            out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+            out.extend_from_slice(&ciphertext);
+            offset += len;
+        }
+        assert_eq!(offset, plaintext.len());
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn test_decrypt_file_chacha_header_with_aes_data_falls_back() {
+        let temp_dir = TempDir::new().unwrap();
+        let input_path = temp_dir.path().join("mislabeled.dat");
+        let output_path = temp_dir.path().join("mislabeled.txt");
+        let key = [0x42u8; 32];
+        let plaintext = b"header says chacha, data is aes";
+
+        // 后端同步加密的历史文件：头部写 ChaCha20，数据实际是 AES-256-GCM
+        create_irregular_encrypted_file(
+            &input_path,
+            plaintext,
+            &key,
+            EncryptionAlgorithm::ChaCha20Poly1305,
+            EncryptionAlgorithm::Aes256Gcm,
+            &[plaintext.len()],
+            plaintext.len() as u64,
+            1,
+        );
+
+        let engine = DecryptEngine::new();
+        engine
+            .decrypt_file(&input_path, &output_path, &create_test_key(&key, 1))
+            .unwrap();
+        assert_eq!(fs::read(&output_path).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn test_decrypt_file_chacha_header_wrong_key_still_reports_decryption_failed() {
+        let temp_dir = TempDir::new().unwrap();
+        let input_path = temp_dir.path().join("mislabeled.dat");
+        let output_path = temp_dir.path().join("mislabeled.txt");
+        let plaintext = b"secret";
+
+        create_irregular_encrypted_file(
+            &input_path,
+            plaintext,
+            &[0x42u8; 32],
+            EncryptionAlgorithm::ChaCha20Poly1305,
+            EncryptionAlgorithm::Aes256Gcm,
+            &[plaintext.len()],
+            plaintext.len() as u64,
+            1,
+        );
+
+        // AES 回退也失败时仍返回 DecryptionFailed，多密钥尝试才能继续换下一个密钥
+        let result = DecryptEngine::new().decrypt_file(
+            &input_path,
+            &output_path,
+            &create_test_key(&[0x43u8; 32], 1),
+        );
+        assert!(matches!(result, Err(DecryptError::DecryptionFailed(_))));
+    }
+
+    #[test]
+    fn test_decrypt_file_recovers_legacy_irregular_chunks() {
+        let temp_dir = TempDir::new().unwrap();
+        let input_path = temp_dir.path().join("legacy.dat");
+        let output_path = temp_dir.path().join("legacy.bin");
+        let key = [0x42u8; 32];
+        let plaintext: Vec<u8> = (0..3000).map(|i| (i % 97) as u8).collect();
+
+        // 头部声明 2 块，实际 3 块
+        create_irregular_encrypted_file(
+            &input_path,
+            &plaintext,
+            &key,
+            EncryptionAlgorithm::Aes256Gcm,
+            EncryptionAlgorithm::Aes256Gcm,
+            &[1000, 500, 1500],
+            3000,
+            2,
+        );
+
+        DecryptEngine::new()
+            .decrypt_file(&input_path, &output_path, &create_test_key(&key, 1))
+            .unwrap();
+        assert_eq!(fs::read(&output_path).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn test_decrypt_file_rejects_size_mismatch() {
+        let temp_dir = TempDir::new().unwrap();
+        let input_path = temp_dir.path().join("mismatch.dat");
+        let output_path = temp_dir.path().join("mismatch.bin");
+        let key = [0x42u8; 32];
+        let plaintext = vec![7u8; 3000];
+
+        create_irregular_encrypted_file(
+            &input_path,
+            &plaintext,
+            &key,
+            EncryptionAlgorithm::Aes256Gcm,
+            EncryptionAlgorithm::Aes256Gcm,
+            &[1000, 2000],
+            3001,
+            2,
+        );
+
+        let result =
+            DecryptEngine::new().decrypt_file(&input_path, &output_path, &create_test_key(&key, 1));
+        assert!(matches!(result, Err(DecryptError::CorruptedFile(_))));
+    }
+
+    #[test]
+    fn test_decrypt_file_keeps_data_from_source_that_grew_during_legacy_encryption() {
+        let temp_dir = TempDir::new().unwrap();
+        let input_path = temp_dir.path().join("grown.dat");
+        let output_path = temp_dir.path().join("grown.bin");
+        let key = [0x42u8; 32];
+        let plaintext: Vec<u8> = (0..3000).map(|i| (i % 83) as u8).collect();
+
+        // 旧版加密：开始时 2000 字节（头部 1 块），加密期间增长到 3000 字节
+        create_irregular_encrypted_file(
+            &input_path,
+            &plaintext,
+            &key,
+            EncryptionAlgorithm::Aes256Gcm,
+            EncryptionAlgorithm::Aes256Gcm,
+            &[1000, 2000],
+            2000,
+            1,
+        );
+
+        DecryptEngine::new()
+            .decrypt_file(&input_path, &output_path, &create_test_key(&key, 1))
+            .unwrap();
+        assert_eq!(fs::read(&output_path).unwrap(), plaintext);
     }
 
     #[test]

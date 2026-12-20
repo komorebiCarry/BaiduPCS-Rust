@@ -1310,7 +1310,7 @@ impl DownloadEngine {
     /// # 参数
     /// - `proxy_config`: 代理配置
     /// - `force_http11`: 是否强制 HTTP/1.1（HTTP/2 降级期间为 true）
-    fn build_download_client(
+    pub(crate) fn build_download_client(
         proxy_config: Option<&ProxyConfig>,
         force_http11: bool,
     ) -> Result<Client> {
@@ -1819,8 +1819,23 @@ impl DownloadEngine {
             _ => (total_size, chunk_size),
         };
 
-        let (output_path, output_reused) = self
-            .prepare_download_output_path(
+        // 持 output_lock 准备输出文件：与收尾协程的 rename 串行，output_finalized 与正式路径上的
+        // 文件状态一致。接管（或放弃接管）后立即复位 output_finalized——接管后产物已回到临时路径；
+        // 没接管时上一轮的收尾标记同样作废，后续任何失败都不能再让清理逻辑认领正式路径上的文件
+        let (output_path, output_reused) = {
+            let output_lock = task.lock().await.output_lock.clone();
+            let _output_guard = output_lock.lock().await;
+            let owns_encrypted_output = {
+                let mut t = task.lock().await;
+                let owns = t.output_finalized && t.is_encrypted;
+                t.output_finalized = false;
+                owns
+            };
+            if owns_encrypted_output {
+                self.reclaim_finalized_output(&local_path, &task_id, total_size)
+                    .await;
+            }
+            self.prepare_download_output_path(
                 &local_path,
                 &task_id,
                 total_size,
@@ -1828,7 +1843,8 @@ impl DownloadEngine {
                 &cancellation_token,
             )
             .await
-            .context("准备本地文件失败")?;
+            .context("准备本地文件失败")?
+        };
 
         // 7. 创建分片管理器
         let chunk_manager = Arc::new(Mutex::new(ChunkManager::new(
@@ -1851,8 +1867,6 @@ impl DownloadEngine {
                 );
                 t.downloaded_size = 0;
             }
-            // 新一轮下载写入新的临时文件，上一轮的收尾标记作废
-            t.output_finalized = false;
             t.mark_downloading();
         }
 
@@ -2835,16 +2849,18 @@ impl DownloadEngine {
 
     /// 启动速度异常检测循环
     ///
-    /// ⚠️ 修复问题3：使用全局总速度而非单任务速度
-    /// 当多任务下载时，新任务加入会分流带宽，单任务速度下降是正常的
-    /// 使用全局速度更准确反映整体网络状况
+    /// 按本任务的单线程平均速度（总速度 / 活跃线程数）判断，而不是全局总速度：
+    /// - 全局总速度下，一个任务正常、另一个卡住的情况看不出来，卡住的任务永远不会刷新链接；
+    /// - 用单线程平均而非任务总速度，任务尾段剩余分片变少、线程被重新分配时的合法降速不会误判；
+    /// - 新任务加入分流带宽导致的降速，由并发变化事件重建基线处理。
     ///
     /// # 参数
     /// * `engine` - 下载引擎（Arc 包装）
+    /// * `task_id` - 本任务 ID（只检测本任务）
     /// * `remote_path` - 远程文件路径
     /// * `total_size` - 文件总大小
     /// * `url_health` - URL 健康管理器
-    /// * `chunk_scheduler` - 分片调度器（用于获取全局速度）
+    /// * `chunk_scheduler` - 分片调度器（用于获取本任务速度和活跃线程数）
     /// * `download_client` - HTTP 客户端
     /// * `refresh_coordinator` - 刷新协调器（防止并发刷新）
     /// * `cancellation_token` - 取消令牌
@@ -2854,6 +2870,7 @@ impl DownloadEngine {
     /// tokio task handle
     pub fn start_speed_anomaly_detection(
         engine: Arc<DownloadEngine>,
+        task_id: String,
         remote_path: String,
         total_size: u64,
         url_health: Arc<Mutex<UrlHealthManager>>,
@@ -2868,6 +2885,9 @@ impl DownloadEngine {
             let mut detector = crate::common::SpeedAnomalyDetector::new(config.clone());
             let check_interval = Duration::from_secs(config.check_interval_secs);
             let mut timer = tokio::time::interval(check_interval);
+            // 刷新链接可能耗时超过检查间隔；默认 Burst 会在返回后连发积压的 tick，
+            // 每次 check 都给 slow_duration_secs 加一个间隔，几毫秒内就再次达阈值
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Closed 之后置为 None，避免 recv() 立即返回导致 select! 空转
             let mut concurrency_rx = Some(concurrency_rx);
 
@@ -2968,14 +2988,23 @@ impl DownloadEngine {
                     continue;
                 }
 
-                // ⚠️ 修复问题3：获取全局总速度（所有活跃任务速度之和）
-                // 而非单个 SpeedCalculator 的速度
-                let global_speed = chunk_scheduler.get_global_speed().await;
+                // 按本任务的单线程平均速度判断（原因见函数文档）。
+                // 任务不在下载中（暂停 / 已下完等），或没有线程在下载
+                // （等待预算许可 / 全局线程 / 分片冷却中）时没有可判断的对象，跳过本轮
+                let Some((task_speed, active_threads)) =
+                    chunk_scheduler.get_task_speed_and_threads(&task_id).await
+                else {
+                    continue;
+                };
+                if active_threads == 0 {
+                    continue;
+                }
+                let per_thread_speed = task_speed / active_threads as u64;
 
                 // 检测异常
-                if detector.check(global_speed) {
+                if detector.check(per_thread_speed) {
                     if let Some(_guard) = refresh_coordinator.try_acquire() {
-                        info!("⚠️ 全局速度异常下降，触发链接刷新");
+                        info!("⚠️ 任务 {} 速度异常下降，触发链接刷新", task_id);
 
                         match engine
                             .refresh_download_links(
@@ -3005,21 +3034,22 @@ impl DownloadEngine {
 
     /// 启动线程停滞检测循环
     ///
-    /// ⚠️ 修复问题4：使用 get_valid_task_speed_values() 过滤掉无效任务
-    /// 避免将刚启动的任务（progress=0）或已完成的任务（progress=total）误判为停滞
-    ///
     /// 核心逻辑：
-    /// 1. 每5秒检查一次所有活跃任务的速度
-    /// 2. 统计速度低于阈值（默认 10KB/s）的任务数量
-    /// 3. 当停滞任务比例超过阈值（默认 80%）时，触发链接刷新
+    /// 1. 每5秒对本任务各下载线程（进行中分片）的实时进度取一次快照
+    /// 2. 用前后两次快照的差值算出每个线程的速度，统计低于阈值（默认 10KB/s）的线程数
+    /// 3. 当停滞线程比例超过阈值（默认 80%）时，触发链接刷新
+    ///    （线程数少于 min_threads 时要求全部停滞，见 `ThreadStagnationDetector::check`）
+    ///
+    /// 任务暂停 / 已下完时跳过检测；两次快照中都在下载的线程才参与统计。
     ///
     /// # 参数
     /// * `engine` - 下载引擎（Arc 包装）
+    /// * `task_id` - 本任务 ID（只检测本任务的线程）
     /// * `remote_path` - 远程文件路径
     /// * `total_size` - 文件总大小
     /// * `url_health` - URL 健康管理器
     /// * `download_client` - HTTP 客户端
-    /// * `chunk_scheduler` - 分片调度器（用于获取任务速度）
+    /// * `chunk_scheduler` - 分片调度器（用于获取线程级实时进度）
     /// * `refresh_coordinator` - 刷新协调器（防止并发刷新）
     /// * `cancellation_token` - 取消令牌
     /// * `config` - 线程停滞检测配置
@@ -3028,6 +3058,7 @@ impl DownloadEngine {
     /// tokio task handle
     pub fn start_stagnation_detection(
         engine: Arc<DownloadEngine>,
+        task_id: String,
         remote_path: String,
         total_size: u64,
         url_health: Arc<Mutex<UrlHealthManager>>,
@@ -3040,11 +3071,16 @@ impl DownloadEngine {
         tokio::spawn(async move {
             let detector = crate::common::ThreadStagnationDetector::new(config.clone());
             let check_interval = Duration::from_secs(5); // 每5秒检查一次
-            let mut timer = tokio::time::interval(check_interval);
 
             // 启动延迟：等待配置的延迟时间后再开始检测
             // 这样可以避免任务刚启动时因为速度还没上来而误判
             tokio::time::sleep(Duration::from_secs(config.startup_delay_secs)).await;
+
+            // timer 必须在启动延迟之后创建，并且不能用默认的 Burst：
+            // 否则睡醒后会立即连发积压的 tick，两次取样只隔几十微秒、几乎没有进度，
+            // 线程速度全为 0 → 必然误判停滞；刷新链接耗时超过间隔后同理
+            let mut timer = tokio::time::interval(check_interval);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             info!(
                 "🔍 线程停滞检测循环已启动: 停滞阈值 {} KB/s, 停滞比例 {:.0}%, 最小线程数 {}",
@@ -3052,6 +3088,14 @@ impl DownloadEngine {
                 config.stagnation_ratio * 100.0,
                 config.min_threads
             );
+
+            // 上一次快照（取样时刻, 线程进度）
+            let mut previous: Option<(
+                std::time::Instant,
+                crate::downloader::chunk::ThreadProgressSnapshot,
+            )> = None;
+            // 连续判定为停滞的窗口数（小样本需要连续两个窗口才确认）
+            let mut stagnant_streak: u32 = 0;
 
             loop {
                 timer.tick().await;
@@ -3061,16 +3105,40 @@ impl DownloadEngine {
                     break;
                 }
 
-                // ⚠️ 修复问题4：使用过滤后的任务速度
-                // 只包含已开始且未完成的任务，排除：
-                // - 刚启动的任务（progress = 0）
-                // - 已完成但未移除的任务（progress = total）
-                let task_speeds = chunk_scheduler.get_valid_task_speed_values().await;
+                // 任务不在下载中（暂停 / 已下完等）：跳过并丢弃旧快照，恢复后重新建立观测窗口
+                let Some(current) = chunk_scheduler.get_task_thread_progress(&task_id).await else {
+                    previous = None;
+                    stagnant_streak = 0;
+                    continue;
+                };
+                let now = std::time::Instant::now();
+                let Some((previous_at, previous_snapshot)) = previous.as_ref() else {
+                    previous = Some((now, current));
+                    continue;
+                };
+                // 兜底：取样间隔过短时差值几乎必然为 0，速度不可信，保留旧快照等下一轮
+                let elapsed = now.duration_since(*previous_at);
+                if elapsed < check_interval / 2 {
+                    continue;
+                }
+                let thread_speeds = crate::downloader::chunk::thread_speeds_between(
+                    previous_snapshot,
+                    &current,
+                    elapsed,
+                );
+                previous = Some((now, current));
 
                 // 检测停滞
-                if detector.check(&task_speeds) {
+                // 线程数不足 min_threads 时 detector 已要求全部停滞，这里再要求连续两个窗口都停滞，
+                // 过滤单次链接级退避 / 慢首包造成的一个窗口的瞬时 0 速
+                let stagnant = detector.check(&thread_speeds);
+                stagnant_streak = if stagnant { stagnant_streak + 1 } else { 0 };
+                let confirmed =
+                    stagnant && (thread_speeds.len() >= config.min_threads || stagnant_streak >= 2);
+                if confirmed {
+                    stagnant_streak = 0;
                     if let Some(_guard) = refresh_coordinator.try_acquire() {
-                        info!("⚠️ 线程大面积停滞，触发链接刷新");
+                        info!("⚠️ 任务 {} 线程大面积停滞，触发链接刷新", task_id);
 
                         match engine
                             .refresh_download_links(
@@ -3175,6 +3243,38 @@ impl DownloadEngine {
             info!("文件准备完成: {:?}, 大小: {} bytes", path, size);
         }
         Ok(())
+    }
+
+    /// 接管本任务已收尾到正式路径的加密产物
+    ///
+    /// 加密任务收尾后正式路径上是本任务下载的密文，解密失败后重试时把它改名回临时路径，
+    /// 断点进度随之沿用，不必整份重新下载。仅在调用方确认归属（`output_finalized` 且为
+    /// 加密任务）、持 `output_lock` 时调用；文件名不是加密文件名、临时文件已存在或大小不符时
+    /// 不动正式路径上的文件。接管失败只告警，回退为常规准备流程（重新下载）。
+    async fn reclaim_finalized_output(&self, final_path: &Path, task_id: &str, size: u64) {
+        let is_encrypted_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::encryption::EncryptionService::is_encrypted_filename);
+        if !is_encrypted_name {
+            return;
+        }
+
+        let temp_path = build_download_temp_path(final_path, task_id);
+        let _guard = self.fs_lock.lock().await;
+        if regular_file_len(&temp_path).is_some() || regular_file_len(final_path) != Some(size) {
+            return;
+        }
+        match tokio::fs::rename(final_path, &temp_path).await {
+            Ok(()) => info!(
+                "接管已收尾的加密下载产物以续传: {:?} -> {:?}",
+                final_path, temp_path
+            ),
+            Err(e) => warn!(
+                "接管已收尾的加密下载产物失败，将重新下载: {:?}, 错误: {}",
+                final_path, e
+            ),
+        }
     }
 
     /// 准备任务专属的下载临时文件
@@ -3411,6 +3511,7 @@ impl DownloadEngine {
                     3,             // max_retries（独立模式使用默认值）
                     None,          // fallback_mgr（独立模式不需要）
                     None,          // http11_trigger（独立模式不需要）
+                    None,          // chunk_progress（独立模式不做停滞检测）
                 )
                 .await
                 // 🔥 独立模式不关心失败分类，解包为 anyhow::Error
@@ -3541,7 +3642,11 @@ impl DownloadEngine {
         // ZeroFailureFrameError（任意失败原因都计数，不要求是 frame error；变体名是历史命名兼容）。
         // 累计阈值由 DownloadEngine 内部维护。
         http11_trigger: Option<H2DowngradeTrigger>,
+        // 🔥 线程级实时进度（scheduler 传入，供线程级停滞检测使用；独立模式为 None）
+        chunk_progress: Option<Arc<crate::downloader::ChunkProgressTracker>>,
     ) -> std::result::Result<(), ChunkDownloadFailure> {
+        // 整个重试循环期间都算同一个下载线程：守卫在函数返回（任意路径）时注销
+        let _chunk_progress_guard = chunk_progress.as_ref().map(|t| t.track(chunk_index));
         // 记录尝试过的链接（避免在同一次重试循环中重复尝试同一个链接）
         let mut tried_urls = std::collections::HashSet::new();
         let mut retries = 0;
@@ -3669,7 +3774,11 @@ impl DownloadEngine {
             let backup_notification_tx_clone = backup_notification_tx.clone();
             // 🔥 使用任务级共享槽位刷新节流器（由调用方传入，所有分片共享同一实例）
             let slot_touch_throttler_clone = slot_touch_throttler.clone();
+            let chunk_progress_clone = chunk_progress.clone();
             let progress_callback = move |bytes: u64| {
+                if let Some(ref tracker) = chunk_progress_clone {
+                    tracker.add(chunk_index, bytes);
+                }
                 // 使用 tokio::task::block_in_place 在同步闭包中执行异步操作
                 tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
@@ -4530,5 +4639,69 @@ mod tests {
             .is_err());
         assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"keep-me");
         assert!(!build_download_temp_path(&final_path, "task-5").exists());
+    }
+
+    /// 加密任务上一轮已收尾（解密失败后重试）：正式路径上本任务的密文要接管回临时路径续用，
+    /// 而不是整文件重下、把它遗留在正式路径上
+    #[tokio::test]
+    async fn test_reclaim_finalized_encrypted_output() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let final_path = dir.path().join("a1b2c3d4-e5f6-7890-abcd-ef1234567890.dat");
+        tokio::fs::write(&final_path, b"ciphertext").await.unwrap();
+
+        let engine = overwrite_test_engine();
+        engine
+            .reclaim_finalized_output(&final_path, "task-8", 10)
+            .await;
+        let (path, reused) = engine
+            .prepare_download_output_path(
+                &final_path,
+                "task-8",
+                10,
+                true,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(reused);
+        assert_eq!(path, build_download_temp_path(&final_path, "task-8"));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"ciphertext");
+        assert!(!final_path.exists());
+    }
+
+    /// 非加密文件名、大小对不上、临时文件已存在：都不得动正式路径上的文件
+    #[tokio::test]
+    async fn test_reclaim_skips_non_encrypted_mismatched_or_existing_temp() {
+        let cases = [
+            ("report.pdf", 13u64, false),
+            ("a1b2c3d4-e5f6-7890-abcd-ef1234567890.dat", 99, false),
+            ("a1b2c3d4-e5f6-7890-abcd-ef1234567890.dat", 13, true),
+        ];
+        for (name, size, temp_exists) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            let final_path = dir.path().join(name);
+            tokio::fs::write(&final_path, b"user-original")
+                .await
+                .unwrap();
+            let temp_path = build_download_temp_path(&final_path, "task-9");
+            if temp_exists {
+                tokio::fs::write(&temp_path, b"partial-temp!")
+                    .await
+                    .unwrap();
+            }
+
+            let engine = overwrite_test_engine();
+            engine
+                .reclaim_finalized_output(&final_path, "task-9", size)
+                .await;
+
+            assert_eq!(
+                tokio::fs::read(&final_path).await.unwrap(),
+                b"user-original",
+                "name={name} size={size} temp_exists={temp_exists}"
+            );
+            assert_eq!(temp_path.exists(), temp_exists, "name={name}");
+        }
     }
 }

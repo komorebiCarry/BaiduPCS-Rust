@@ -209,6 +209,10 @@
               <span class="stat-label">剩余时间:</span>
               <span class="stat-value">{{ formatETA(calculateETA(item)) }}</span>
             </div>
+            <div class="stat-item" v-if="(item.status === 'completed' || item.status === 'rapid_upload_success') && item.completed_at">
+              <span class="stat-label">完成时间:</span>
+              <span class="stat-value">{{ formatTimestamp(item.completed_at) }}</span>
+            </div>
             <div class="stat-item" v-if="item.error">
               <span class="stat-label error">错误:</span>
               <span class="stat-value error">{{ item.error }}</span>
@@ -258,6 +262,7 @@ import {
   Location,
   MoreFilled,
 } from '@element-plus/icons-vue'
+import { formatTimestamp } from '@/api/utils'
 import {useIsMobile} from '@/utils/responsive'
 import {createAdaptivePoller} from '@/utils/backendHealth'
 // 🔥 WebSocket 相关导入

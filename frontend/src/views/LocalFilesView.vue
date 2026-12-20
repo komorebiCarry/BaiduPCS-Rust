@@ -59,6 +59,7 @@
           :data="fileList"
           style="width: 100%"
           @row-click="handleRowClick"
+          @row-dblclick="handleRowDblClick"
           @selection-change="handleSelectionChange"
           @sort-change="handleSortChange"
           :default-sort="{ prop: 'name', order: 'ascending' }"
@@ -87,6 +88,14 @@
         <el-table-column label="修改时间" width="180" prop="updatedAt" sortable="custom">
           <template #default="{ row }">
             {{ formatTime(row.updatedAt) }}
+          </template>
+        </el-table-column>
+
+        <el-table-column label="操作" width="90">
+          <template #default="{ row }">
+            <el-button v-if="canPreview(row)" link type="primary" @click.stop="openPreview(row)">
+              {{ previewLabel(row) }}
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -140,6 +149,9 @@
       <el-empty v-if="!loading && fileList.length === 0" description="当前目录为空"/>
     </div>
 
+    <!-- 在线预览 / 播放 -->
+    <FilePreviewDialog v-model="previewVisible" :target="previewTarget" />
+
     <div
         v-if="isMobile && selectedFiles.length > 0"
         class="mobile-batch-bar"
@@ -167,6 +179,9 @@ import { ref, onMounted, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listLocalFiles, deleteLocalFiles, type FileEntry, type SortField, type SortOrder } from '@/api/localFiles'
 import { formatFileSize, formatTime } from '@/api/filesystem'
+import type { PreviewTarget } from '@/api/stream'
+import FilePreviewDialog from '@/components/FilePreviewDialog.vue'
+import { getPreviewInfo, isMediaKind } from '@/utils/previewKind'
 import { useIsMobile } from '@/utils/responsive'
 
 const isMobile = useIsMobile()
@@ -184,6 +199,8 @@ const sortOrder = ref<SortOrder>('asc')
 const fileListRef = ref<HTMLElement | null>(null)
 const selectedFiles = ref<FileEntry[]>([])
 const batchDeleting = ref(false)
+const previewVisible = ref(false)
+const previewTarget = ref<PreviewTarget | null>(null)
 
 // 本地路径的分隔符随系统而定：Windows 是 \，类 Unix 是 /，两种都要能拆
 const PATH_SEPARATOR_RE = /[\\/]/
@@ -231,8 +248,8 @@ async function loadFiles(path: string, append: boolean = false) {
 
     hasMore.value = data.hasMore
     currentPage.value = data.page
-  } catch (error: any) {
-    ElMessage.error(error.message || '加载本地文件列表失败')
+  } catch (error) {
+    ElMessage.error((error instanceof Error && error.message) || '加载本地文件列表失败')
   } finally {
     loading.value = false
     loadingMore.value = false
@@ -275,9 +292,37 @@ function refreshFileList() {
 }
 
 function handleRowClick(row: FileEntry) {
+  // 移动端已有勾选（底部批量栏出现）：点文件卡片切换勾选，不弹预览打断批量操作；文件夹照常进入
+  if (isMobile.value && row.entryType === 'file' && selectedFiles.value.length > 0) {
+    toggleMobileSelect(row)
+    return
+  }
   if (row.entryType === 'directory') {
     navigateToDir(row.path)
+  } else if (isMobile.value && canPreview(row)) {
+    // 移动端卡片：点文件直接预览（桌面端单击不打开，避免勾选时误触，改为双击或操作列）
+    openPreview(row)
   }
+}
+
+// 桌面端双击文件行：预览
+function handleRowDblClick(row: FileEntry) {
+  if (canPreview(row)) {
+    openPreview(row)
+  }
+}
+
+function canPreview(row: FileEntry): boolean {
+  return row.entryType === 'file' && getPreviewInfo(row.name).kind !== 'unsupported'
+}
+
+function previewLabel(row: FileEntry): string {
+  return isMediaKind(getPreviewInfo(row.name).kind) ? '播放' : '预览'
+}
+
+function openPreview(row: FileEntry) {
+  previewTarget.value = { source: 'local', path: row.path, name: row.name, size: row.size ?? 0 }
+  previewVisible.value = true
 }
 
 function getRowClassName({ row }: { row: FileEntry }) {
@@ -335,9 +380,9 @@ async function handleBatchDelete() {
               }
               selectedFiles.value = []
               await refreshFileList()
-            } catch (error: any) {
+            } catch (error) {
               done()
-              ElMessage.error(error.message || '删除失败')
+              ElMessage.error((error instanceof Error && error.message) || '删除失败')
             } finally {
               instance.confirmButtonLoading = false
             }

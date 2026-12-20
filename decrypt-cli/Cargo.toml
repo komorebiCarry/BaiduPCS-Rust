@@ -1,6 +1,6 @@
 [package]
 name = "decrypt-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "独立的命令行解密工具，用于解密 BaiduPCS-Rust 加密的文件"
 authors = ["BaiduPCS-Rust Team"]

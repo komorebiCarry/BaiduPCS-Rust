@@ -78,6 +78,70 @@ pub struct AppConfig {
     /// 消息通知配置（Gotify / 通用 Webhook）；老配置缺该段时默认关闭
     #[serde(default)]
     pub notification: crate::notification::NotificationConfig,
+    /// 在线播放 / 预览配置
+    #[serde(default)]
+    pub stream: StreamConfig,
+}
+
+// ============================================================================
+// 在线播放配置
+// ============================================================================
+
+/// 在线播放 / 预览配置（除 `progressive_decrypt` 保存后立即生效外，其余重启后生效）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamConfig {
+    /// 所有播放会话合计的上游并发连接数
+    #[serde(default = "default_stream_max_upstream_connections")]
+    pub max_upstream_connections: usize,
+    /// 单个播放请求的预读深度（同时在途的子请求数）；普通号可调到 3 抵消单连接限速
+    #[serde(default = "default_stream_prefetch_depth")]
+    pub prefetch_depth: usize,
+    /// 同一账号每分钟最多取链次数，超过返回 429，避免频繁 seek 触发风控
+    #[serde(default = "default_stream_locate_rate_per_minute")]
+    pub locate_rate_per_minute: usize,
+    /// 同时播放的加密文件请求上限（每个约占 2 × 16MB 内存），超过返回 503
+    #[serde(default = "default_stream_max_sessions")]
+    pub max_sessions: usize,
+    /// 解密块 LRU 缓存总量（MB），0 表示不缓存
+    #[serde(default = "default_stream_decrypted_cache_mb")]
+    pub decrypted_cache_mb: usize,
+    /// 加密音视频边下边解：不等整块下完校验就先输出，起播从「下完一整块（约 16MB）」降到秒级。
+    /// 代价是 tag 校验前未认证的明文已经发给浏览器（被篡改时最坏花屏一帧后断流），默认关闭
+    #[serde(default)]
+    pub progressive_decrypt: bool,
+}
+
+fn default_stream_max_upstream_connections() -> usize {
+    8
+}
+
+fn default_stream_prefetch_depth() -> usize {
+    2
+}
+
+fn default_stream_locate_rate_per_minute() -> usize {
+    20
+}
+
+fn default_stream_max_sessions() -> usize {
+    4
+}
+
+fn default_stream_decrypted_cache_mb() -> usize {
+    128
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            max_upstream_connections: default_stream_max_upstream_connections(),
+            prefetch_depth: default_stream_prefetch_depth(),
+            locate_rate_per_minute: default_stream_locate_rate_per_minute(),
+            max_sessions: default_stream_max_sessions(),
+            decrypted_cache_mb: default_stream_decrypted_cache_mb(),
+            progressive_decrypt: false,
+        }
+    }
 }
 
 // ============================================================================
@@ -697,8 +761,8 @@ pub struct DownloadConfig {
 ///
 /// 用于配置三层检测机制的参数：
 /// 1. 定时刷新：每隔固定时间强制刷新CDN链接
-/// 2. 速度异常检测：检测全局速度异常下降时触发刷新
-/// 3. 线程停滞检测：检测大面积线程停滞时触发刷新
+/// 2. 速度异常检测：检测单个任务的单线程平均速度异常下降时触发刷新
+/// 3. 线程停滞检测：检测单个任务内大面积线程停滞时触发刷新
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CdnRefreshConfig {
     /// 是否启用CDN刷新功能
@@ -733,7 +797,7 @@ pub struct CdnRefreshConfig {
     #[serde(default = "default_stagnation_ratio_percent")]
     pub stagnation_ratio_percent: u64,
 
-    /// 最小检测线程数，少于此数不进行停滞检测，默认3
+    /// 最小检测线程数（单任务内），少于此数时要求全部线程停滞才触发，默认3
     #[serde(default = "default_min_threads_for_detection")]
     pub min_threads_for_detection: usize,
 
@@ -799,7 +863,7 @@ impl CdnRefreshConfig {
             speed_drop_threshold: self.speed_drop_threshold_percent as f64 / 100.0,
             duration_threshold_secs: self.speed_drop_duration_secs,
             check_interval_secs: 5,         // 固定5秒检查一次
-            min_baseline_speed: 100 * 1024, // 最小基线速度 100KB/s
+            min_baseline_speed: 100 * 1024, // 单线程基线低于 100KB/s 时不做下降判定
         }
     }
 
@@ -1018,6 +1082,14 @@ pub struct PersistenceConfig {
     #[serde(default = "default_auto_recover_tasks")]
     pub auto_recover_tasks: bool,
 
+    /// 重启后自动继续未完成的任务（默认关闭）
+    ///
+    /// 仅在 `auto_recover_tasks` 开启时生效。开启后，重启前未完成、且不是用户手动暂停的
+    /// 下载 / 上传 / 文件夹下载任务会在启动恢复后重新进入等待队列（仍受并发槽位限制）；
+    /// 用户手动暂停的任务保持暂停。自动备份、分享同步的内部任务由各自模块恢复，不受影响。
+    #[serde(default)]
+    pub auto_resume_on_restart: bool,
+
     /// WAL 文件保留天数（超过此天数的未完成任务 WAL 将被清理）
     #[serde(default = "default_wal_retention_days")]
     pub wal_retention_days: u64,
@@ -1075,6 +1147,7 @@ impl Default for PersistenceConfig {
             db_path: default_global_db_path(),
             wal_flush_interval_ms: default_wal_flush_interval_ms(),
             auto_recover_tasks: default_auto_recover_tasks(),
+            auto_resume_on_restart: false,
             wal_retention_days: default_wal_retention_days(),
             history_archive_hour: default_history_archive_hour(),
             history_archive_minute: default_history_archive_minute(),
@@ -1373,6 +1446,7 @@ impl Default for AppConfig {
             share_sync: ShareSyncConfig::default(),
             ui: UiConfig::default(),
             notification: crate::notification::NotificationConfig::default(),
+            stream: StreamConfig::default(),
         }
     }
 }

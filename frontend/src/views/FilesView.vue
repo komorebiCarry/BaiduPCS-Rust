@@ -202,8 +202,10 @@
           ref="fileTableRef"
           v-loading="loading"
           :data="fileList"
+          row-key="fs_id"
           style="width: 100%"
           @row-click="handleRowClick"
+          @row-dblclick="handleRowDblClick"
           @row-contextmenu="handleRowContextMenu"
           @selection-change="handleSelectionChange"
           @sort-change="handleSortChange"
@@ -211,13 +213,10 @@
           :row-class-name="getRowClassName"
       >
         <el-table-column type="selection" width="55" />
-        <el-table-column label="文件名" min-width="400" prop="server_filename" sortable="custom">
+        <el-table-column label="文件名" min-width="240" prop="server_filename" sortable="custom">
           <template #default="{ row }">
             <div class="file-name" :title="(row.is_encrypted || row.is_encrypted_folder) ? `加密${row.isdir === 1 ? '文件夹' : '文件'}: ${row.server_filename}` : ''">
-              <el-icon :size="20" class="file-icon">
-                <Folder v-if="row.isdir === 1"/>
-                <Document v-else/>
-              </el-icon>
+              <FileTypeIcon :name="getDisplayName(row)" :is-dir="row.isdir === 1" :size="20" class="file-icon" />
               <span>{{ getDisplayName(row) }}</span>
               <el-tag v-if="row.is_encrypted || row.is_encrypted_folder" type="warning" size="small" class="encrypted-tag">
                 加密
@@ -301,13 +300,10 @@
               @change="() => toggleMobileSelect(item)"
           />
           <div class="file-card-main">
-            <el-icon :size="36" class="file-card-icon" :color="item.isdir === 1 ? '#e6a23c' : '#409eff'">
-              <Folder v-if="item.isdir === 1"/>
-              <Document v-else/>
-            </el-icon>
+            <FileTypeIcon :name="getDisplayName(item)" :is-dir="item.isdir === 1" :size="36" class="file-card-icon" />
             <div class="file-card-info">
               <div class="file-card-name" :title="(item.is_encrypted || item.is_encrypted_folder) ? `加密${item.isdir === 1 ? '文件夹' : '文件'}: ${item.server_filename}` : ''">
-                {{ getDisplayName(item) }}
+                <span class="file-card-name__text">{{ getDisplayName(item) }}</span>
                 <el-tag v-if="item.is_encrypted || item.is_encrypted_folder" type="warning" size="small" class="encrypted-tag-mobile">
                   加密
                 </el-tag>
@@ -316,7 +312,7 @@
                 <span v-if="item.isdir === 0">{{ formatFileSize(item.size) }}</span>
                 <span v-else>文件夹</span>
                 <span class="meta-divider">·</span>
-                <span>{{ formatTime(item.server_mtime) }}</span>
+                <span class="meta-time">{{ formatTime(item.server_mtime) }}</span>
               </div>
             </div>
           </div>
@@ -459,6 +455,12 @@
         :files="crossAccountFiles"
         :initial-mode="crossAccountMode"
         @finished="handleCrossAccountFinished"
+    />
+
+    <!-- 在线预览 / 播放 -->
+    <FilePreviewDialog
+        v-model="previewVisible"
+        :target="previewTarget"
     />
 
     <!-- 文件右键菜单 -->
@@ -605,6 +607,10 @@ import NetdiskFolderPickerModal from '@/components/NetdiskFolderPickerModal.vue'
 import FileContextMenu, {type ContextMenuItem} from '@/components/FileContextMenu.vue'
 import FileConflictDialog, {type ConflictChoice, type ConflictEntry} from '@/components/FileConflictDialog.vue'
 import CrossAccountTransferDialog from '@/components/CrossAccountTransferDialog.vue'
+import FileTypeIcon from '@/components/FileTypeIcon.vue'
+import FilePreviewDialog from '@/components/FilePreviewDialog.vue'
+import type {PreviewTarget} from '@/api/stream'
+import {getPreviewInfo, isMediaKind} from '@/utils/previewKind'
 import type {CrossAccountJob, CrossAccountMode} from '@/api/crossAccount'
 import {useAuthStore} from '@/stores/auth'
 import {useUiPrefsStore} from '@/stores/uiPrefs'
@@ -621,6 +627,8 @@ import {
   Switch as SwitchIcon,
   Refresh as RefreshIcon,
   Upload as UploadIcon,
+  VideoPlay as VideoPlayIcon,
+  View as ViewIcon,
 } from '@element-plus/icons-vue'
 import {useIsMobile} from '@/utils/responsive'
 import {createDownload, createFolderDownload, createBatchDownload, type BatchDownloadItem, type DownloadConflictStrategy} from '@/api/download'
@@ -678,6 +686,8 @@ const showFilePicker = ref(false)
 
 // 批量选择状态
 const selectedFiles = ref<FileItem[]>([])
+// 已选 fs_id 集合：供表格行 class / 移动端卡片逐行判断选中，避免每行线性扫描 selectedFiles
+const selectedFsIds = computed(() => new Set(selectedFiles.value.map((f) => f.fs_id)))
 const showDownloadPicker = ref(false)
 const batchDownloading = ref(false)
 const batchDeleting = ref(false)
@@ -907,10 +917,58 @@ function refreshFileList() {
 
 // 行点击事件
 function handleRowClick(row: FileItem) {
+  // 移动端已有勾选（底部批量栏出现）：点文件卡片切换勾选，不弹预览打断批量操作；文件夹照常进入
+  if (isMobile.value && row.isdir === 0 && selectedFiles.value.length > 0) {
+    toggleMobileSelect(row)
+    return
+  }
   if (row.isdir === 1) {
     // 进入目录
     navigateToDir(row.path)
+  } else if (isMobile.value && canPreview(row)) {
+    // 移动端卡片：点文件直接预览（桌面端单击不打开，避免误触，改为双击）
+    openPreview(row)
   }
+}
+
+// 桌面端双击文件行：预览
+function handleRowDblClick(row: FileItem) {
+  if (row.isdir === 0 && canPreview(row)) {
+    openPreview(row)
+  }
+}
+
+// =====================================================
+// 在线预览 / 播放
+// =====================================================
+
+const previewVisible = ref(false)
+/** uid 是打开预览时的快照：弹窗开着时切换账号，不能拿新账号去签发旧文件的票据 */
+const previewTarget = ref<PreviewTarget | null>(null)
+
+/** 加密且没有加密映射：拿不到原始文件名，类型要等服务端解密首块后识别 */
+function isTypeUnknown(file: FileItem): boolean {
+  return file.is_encrypted && !file.original_name
+}
+
+/** 按显示名（加密文件用原始名）判断类型是否可预览；类型未知的加密文件也给预览入口，由服务端识别 */
+function canPreview(file: FileItem): boolean {
+  if (file.isdir !== 0) return false
+  return isTypeUnknown(file) || getPreviewInfo(getDisplayName(file)).kind !== 'unsupported'
+}
+
+function openPreview(file: FileItem) {
+  previewTarget.value = {
+    source: 'remote',
+    uid: authStore.activeUid,
+    fs_id: file.fs_id,
+    path: file.path,
+    name: getDisplayName(file),
+    size: file.is_encrypted ? (file.original_size ?? file.size) : file.size,
+    encrypted: file.is_encrypted,
+    typeUnknown: isTypeUnknown(file),
+  }
+  previewVisible.value = true
 }
 
 // 行样式
@@ -918,6 +976,7 @@ function getRowClassName({row}: { row: FileItem }) {
   const classes: string[] = []
   if (row.isdir === 1) classes.push('directory-row')
   if (locatedPath.value !== null && row.path === locatedPath.value) classes.push('row-located')
+  if (selectedFsIds.value.has(row.fs_id)) classes.push('is-selected')
   return classes.join(' ')
 }
 
@@ -1235,7 +1294,7 @@ function handleSelectionChange(selection: FileItem[]) {
 }
 
 function isFileSelected(item: FileItem): boolean {
-  return selectedFiles.value.some((f) => f.fs_id === item.fs_id)
+  return selectedFsIds.value.has(item.fs_id)
 }
 
 function toggleMobileSelect(item: FileItem) {
@@ -2182,6 +2241,14 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   if (single?.isdir === 1) {
     items.push({ key: 'open', label: '打开', icon: FolderOpenedIcon })
   }
+  if (single && canPreview(single)) {
+    const media = isMediaKind(getPreviewInfo(getDisplayName(single)).kind)
+    items.push({
+      key: 'preview',
+      label: media ? '播放' : '预览',
+      icon: media ? VideoPlayIcon : ViewIcon,
+    })
+  }
   if (single && isSearchMode.value) {
     items.push({ key: 'open-parent', label: '打开所在目录', icon: FolderIcon })
   }
@@ -2244,7 +2311,7 @@ function openContextMenu(x: number, y: number, targets: FileItem[]) {
 /** PC 表格行右键：与百度网盘网页版一致，右键已选中的行作用于整个选区，否则改为只选中该行 */
 function handleRowContextMenu(row: FileItem, _column: unknown, event: MouseEvent) {
   event.preventDefault()
-  const inSelection = selectedFiles.value.some((f) => f.fs_id === row.fs_id)
+  const inSelection = selectedFsIds.value.has(row.fs_id)
   if (!inSelection) {
     fileTableRef.value?.clearSelection()
     fileTableRef.value?.toggleRowSelection(row, true)
@@ -2278,6 +2345,9 @@ function handleContextMenuSelect(key: string) {
       break
     case 'open-parent':
       navigateToDir(dirname(first.path))
+      break
+    case 'preview':
+      openPreview(first)
       break
     case 'download':
       void downloadFiles(targets)
@@ -2322,7 +2392,7 @@ void joinPath
 
 <script lang="ts">
 // 图标导入
-export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Download, Share, Loading, Link, Delete, Search, Close, CopyDocument, Rank, Switch, Edit, MoreFilled, Operation} from '@element-plus/icons-vue'
+export {Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Download, Share, Loading, Link, Delete, Search, Close, CopyDocument, Rank, Switch, Edit, MoreFilled, Operation} from '@element-plus/icons-vue'
 </script>
 
 <style scoped lang="scss">
@@ -2597,12 +2667,17 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
   }
 }
 
+// 屏蔽 Element Plus JS 残留的 .hover-row 灰底，仅由纯 CSS :hover 控制行悬浮高亮
+:deep(.el-table__body tr.hover-row:not(:hover) > td.el-table__cell) {
+  background-color: var(--el-table-tr-bg-color);
+}
+
 :deep(.directory-row) {
   cursor: pointer;
+}
 
-  &:hover {
-    background-color: #f5f7fa;
-  }
+:deep(.el-table__body tr.el-table__row.is-selected > td.el-table__cell) {
+  background-color: #ecf5ff;
 }
 
 // 「定位到网盘」目标行：常亮浅底色 + 进入时闪烁两次
@@ -2615,6 +2690,14 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
 .mobile-file-card.row-located {
   background-color: #ecf5ff;
   animation: row-located-flash 1.6s ease-in-out;
+}
+
+:deep(.el-table__body tr.el-table__row:hover > td.el-table__cell) {
+  background-color: #f5f7fa;
+}
+
+:deep(.el-table__body tr.el-table__row.is-selected:hover > td.el-table__cell) {
+  background-color: #e2effd;
 }
 
 :deep(.el-table__row) {
@@ -2803,6 +2886,14 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
     align-items: center;
     gap: 4px;
 
+    // 容器是 flex，文字会成为匿名 flex 子项，容器上的 text-overflow 对它不生效；
+    // 省略号必须加在包住文字的子元素上
+    .file-card-name__text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
     .encrypted-tag-mobile {
       flex-shrink: 0;
     }
@@ -2821,6 +2912,18 @@ export {Folder, Document, Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Dow
 
     .meta-divider {
       color: #dcdfe6;
+    }
+
+    // 同 .file-card-name：flex 子项要自己收缩并显示省略号，大小 / "文件夹" 保持完整
+    > span {
+      flex-shrink: 0;
+    }
+
+    > .meta-time {
+      flex-shrink: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   }
 

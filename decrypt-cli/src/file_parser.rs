@@ -151,29 +151,44 @@ impl<R: Read> ChunkReader<R> {
         self.current_chunk
     }
 
-    /// 是否还有更多分块
+    /// 文件头声明的分块是否还有剩余
+    ///
+    /// 实际块数可能多于声明（见 [`Self::read_next_chunk`]），所以返回 `false` 不代表已读到文件末尾。
     pub fn has_more(&self) -> bool {
         self.current_chunk < self.total_chunks
     }
 
     /// 读取下一个分块
+    ///
+    /// 头部声明的分块缺失视为文件损坏；声明的分块读完后继续读到 EOF：
+    /// 后端加密时如果发生过 short read，实际块数会多于头部的 `total_chunks`，
+    /// 按声明块数停止会静默丢掉尾部数据。
     pub fn read_next_chunk(&mut self) -> Result<Option<ChunkData>, DecryptError> {
-        if !self.has_more() {
-            return Ok(None);
-        }
-
         // 读取块 Nonce（12 字节）
         let mut nonce = [0u8; 12];
-        self.reader.read_exact(&mut nonce).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                DecryptError::CorruptedFile(format!(
-                    "分块 {} 的 Nonce 数据不完整",
-                    self.current_chunk
-                ))
-            } else {
-                DecryptError::IoError(e)
+        if self.has_more() {
+            self.reader.read_exact(&mut nonce).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    DecryptError::CorruptedFile(format!(
+                        "分块 {} 的 Nonce 数据不完整",
+                        self.current_chunk
+                    ))
+                } else {
+                    DecryptError::IoError(e)
+                }
+            })?;
+        } else {
+            match read_full(&mut self.reader, &mut nonce)? {
+                0 => return Ok(None),
+                12 => {}
+                n => {
+                    return Err(DecryptError::CorruptedFile(format!(
+                        "分块 {} 的 Nonce 数据不完整: 仅 {} 字节",
+                        self.current_chunk, n
+                    )))
+                }
             }
-        })?;
+        }
 
         // 读取密文长度（4 字节，小端序）
         let mut len_bytes = [0u8; 4];
@@ -228,6 +243,20 @@ impl<R: Read> Iterator for ChunkReader<R> {
             Err(e) => Some(Err(e)),
         }
     }
+}
+
+/// 循环读取直到 `buf` 填满或遇到 EOF，返回实际读到的字节数
+fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 /// 派生块 Nonce
@@ -432,6 +461,40 @@ mod tests {
 
         // 没有更多分块
         assert!(reader.read_next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_chunk_reader_reads_chunks_beyond_declared_count() {
+        let mut data = Vec::new();
+        for (nonce, len) in [(1u8, 8u32), (2, 4), (3, 6)] {
+            data.extend_from_slice(&[nonce; 12]);
+            data.extend_from_slice(&len.to_le_bytes());
+            data.extend_from_slice(&vec![nonce; len as usize]);
+        }
+
+        // 头部只声明 1 块（历史 short read 文件），实际有 3 块
+        let mut reader = ChunkReader::new(Cursor::new(data), 1);
+        let nonces: Vec<u8> = std::iter::from_fn(|| reader.read_next_chunk().unwrap())
+            .map(|chunk| chunk.nonce[0])
+            .collect();
+        assert_eq!(nonces, vec![1, 2, 3]);
+        assert!(!reader.has_more());
+    }
+
+    #[test]
+    fn test_chunk_reader_truncated_extra_chunk_nonce() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[1u8; 12]);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&[0xAA; 4]);
+        data.extend_from_slice(&[0u8; 5]); // 声明块之后残留半个块头
+
+        let mut reader = ChunkReader::new(Cursor::new(data), 1);
+        assert!(reader.read_next_chunk().unwrap().is_some());
+        assert!(matches!(
+            reader.read_next_chunk(),
+            Err(DecryptError::CorruptedFile(_))
+        ));
     }
 
     #[test]

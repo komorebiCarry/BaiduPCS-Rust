@@ -337,7 +337,7 @@ fn retry_remove_temp_files(temp_files: &[PathBuf]) -> Vec<PathBuf> {
 /// 取消文件夹下载并删除文件的磁盘收尾（在 spawn_blocking 中执行）
 ///
 /// 1. 补删残留的子任务临时文件；
-/// 2. `existed_before` 中删除任务后已不存在的，即为子任务实际删掉的文件；
+/// 2. `removed_by_tasks` 为删除子任务时实际删掉的文件；
 /// 3. 删除已归档的已完成子任务文件；
 /// 4. 沿以上实际删除的文件清理变空的目录。
 ///
@@ -345,12 +345,12 @@ fn retry_remove_temp_files(temp_files: &[PathBuf]) -> Vec<PathBuf> {
 fn remove_folder_outputs_blocking(
     root: &Path,
     archived: &[PathBuf],
-    existed_before: Vec<PathBuf>,
+    removed_by_tasks: Vec<PathBuf>,
     temp_files: &[PathBuf],
     root_removable: bool,
 ) -> usize {
     let mut removed = retry_remove_temp_files(temp_files);
-    removed.extend(existed_before.into_iter().filter(|p| !p.exists()));
+    removed.extend(removed_by_tasks);
 
     let mut archived_removed = 0usize;
     for path in archived {
@@ -801,6 +801,17 @@ impl FolderDownloadManager {
                 }
             }
 
+            // 🔥 确定暂停来源（重启自动继续用）。必须在下方覆盖为 Paused 之前、
+            // 基于重启前的持久化状态判定，否则每次重启后所有文件夹都会被当成「手动暂停」。
+            // - 重启前已失败：需要用户手动重试，按手动暂停处理（与单文件失败任务不自动重试一致）
+            // - 旧数据（无标记）：重启前是 Paused 视为手动暂停，其余视为未完成
+            // 结果随下方 persist_folder 落盘，此后重启不再依赖推断。
+            if persisted.status == FolderStatus::Failed {
+                folder.paused_by_user = Some(true);
+            } else if folder.paused_by_user.is_none() {
+                folder.paused_by_user = Some(persisted.status == FolderStatus::Paused);
+            }
+
             // 将状态设置为 Paused，等待用户手动恢复
             folder.status = FolderStatus::Paused;
 
@@ -835,6 +846,40 @@ impl FolderDownloadManager {
         info!("文件夹恢复完成: 恢复 {} 个, 跳过 {} 个", restored, skipped);
 
         (restored, skipped)
+    }
+
+    /// 🔥 重启自动继续：返回可自动继续的已恢复文件夹 `(folder_id, created_at)`
+    ///
+    /// 条件：暂停中、非用户手动暂停、非内部文件夹（自动备份 / 分享同步由各自模块恢复），
+    /// 且归属账号的下载管理器存在 —— `resume_folder` 会先改文件夹状态再查管理器，
+    /// 管理器缺失时文件夹会卡在「下载中」却没有任何子任务在跑，所以提前排除。
+    pub async fn auto_resumable_folders(&self) -> Vec<(String, i64)> {
+        let candidates: Vec<(String, i64, Uid)> = self
+            .folders
+            .read()
+            .await
+            .values()
+            .filter(|f| {
+                f.status == FolderStatus::Paused
+                    && f.paused_by_user == Some(false)
+                    && f.backup_config_id.is_none()
+            })
+            .map(|f| (f.id.clone(), f.created_at, f.owner_uid))
+            .collect();
+
+        let mut result = Vec::with_capacity(candidates.len());
+        for (id, created_at, owner_uid) in candidates {
+            if self.download_manager_for(owner_uid).await.is_some() {
+                result.push((id, created_at));
+            } else {
+                warn!(
+                    "重启自动继续跳过文件夹 {}：owner_uid={} 无下载管理器",
+                    id,
+                    owner_uid.raw()
+                );
+            }
+        }
+        result
     }
 
     /// 同步恢复的子任务进度到文件夹
@@ -3575,6 +3620,18 @@ impl FolderDownloadManager {
 
     /// 暂停文件夹下载
     pub async fn pause_folder(&self, folder_id: &str) -> Result<()> {
+        self.pause_folder_inner(folder_id, false).await
+    }
+
+    /// 用户手动暂停文件夹下载
+    ///
+    /// 与 `pause_folder` 相同，额外持久化 `paused_by_user = true`，使「重启自动继续」
+    /// 跳过该文件夹。仅供用户操作入口调用；抢占、分享同步等系统暂停走 `pause_folder`。
+    pub async fn pause_folder_by_user(&self, folder_id: &str) -> Result<()> {
+        self.pause_folder_inner(folder_id, true).await
+    }
+
+    async fn pause_folder_inner(&self, folder_id: &str, by_user: bool) -> Result<()> {
         info!("暂停文件夹下载: {}", folder_id);
 
         // 🔥 关键：先更新文件夹状态为 Paused，阻止 task_completed_listener 创建新任务
@@ -3586,6 +3643,9 @@ impl FolderDownloadManager {
                 let old_status = format!("{:?}", folder.status).to_lowercase();
                 let owner_uid = folder.owner_uid;
                 folder.mark_paused();
+                if by_user {
+                    folder.paused_by_user = Some(true);
+                }
                 info!("文件夹 {} 状态已标记为暂停", folder.name);
                 (old_status, Some(owner_uid))
             } else {
@@ -3695,6 +3755,9 @@ impl FolderDownloadManager {
             }
 
             let old_status = format!("{:?}", folder.status).to_lowercase();
+
+            // 🔥 继续 = 不再是手动暂停（随函数末尾的 persist_folder 落盘）
+            folder.paused_by_user = Some(false);
 
             // 🔥 如果从 Failed 恢复，重置失败计数（失败的子任务将被重新调度）
             if folder.status == FolderStatus::Failed {
@@ -4124,34 +4187,20 @@ impl FolderDownloadManager {
         //   - 从 tasks HashMap 移除
         //   - 已完成子任务按 delete_files 删除正式文件；未完成子任务只删自己的临时文件，
         //     正式路径上的用户原文件保留
-        //   删除文件时，先记下各子任务名下存在的文件：删除后仍存在的即被保留（如用户原文件），
-        //   不存在的才算本次删掉的，后续只沿这些文件所在目录清理空目录。
-        //   文件系统检查放到阻塞线程池，避免大文件夹/网络盘上阻塞异步运行时。
+        //   各子任务返回自己实际删掉的文件，后续只沿这些文件所在目录清理空目录。不在删除前
+        //   对文件存在性拍快照：删除前面的子任务会释放槽位，排队的子任务可能在快照之后才
+        //   启动并下完，它的文件不在快照里，所在目录就会漏清理。
         let temp_files: Vec<PathBuf> = tasks
             .iter()
             .map(|t| crate::downloader::engine::build_download_temp_path(&t.local_path, &t.id))
             .collect();
-        let existed_before: Vec<PathBuf> = if delete_files {
-            let candidates: Vec<PathBuf> = tasks
-                .iter()
-                .flat_map(|t| {
-                    [
-                        t.local_path.clone(),
-                        crate::downloader::engine::build_legacy_download_temp_path(&t.local_path),
-                    ]
-                })
-                .chain(temp_files.iter().cloned())
-                .collect();
-            tokio::task::spawn_blocking(move || {
-                candidates.into_iter().filter(|p| p.exists()).collect()
-            })
-            .await
-            .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let mut removed_by_tasks: Vec<PathBuf> = Vec::new();
         for task in tasks {
-            if let Err(e) = download_manager.delete_task(&task.id, delete_files).await {
+            let (removed, result) = download_manager
+                .delete_task_reporting_removed(&task.id, delete_files)
+                .await;
+            removed_by_tasks.extend(removed);
+            if let Err(e) = result {
                 warn!("删除文件夹子任务 {} 失败: {:#}", task.id, e);
             }
         }
@@ -4181,7 +4230,7 @@ impl FolderDownloadManager {
                 self.delete_folder_download_outputs(
                     folder_id,
                     &root_path,
-                    existed_before,
+                    removed_by_tasks,
                     temp_files,
                     root_removable,
                 )
@@ -4226,7 +4275,7 @@ impl FolderDownloadManager {
 
     /// 删除一次文件夹下载产生的文件
     ///
-    /// 活跃子任务已由 `delete_task` 处理（`existed_before` 为删除前其名下存在的文件，
+    /// 活跃子任务已由 `delete_task` 处理（`removed_by_tasks` 为其实际删掉的文件，
     /// `temp_files` 为其专属临时文件，残留的会补删）；这里补删已归档（历史库）的
     /// 已完成子任务文件，再清理因此变空的目录。
     /// 历史记录不可用时只删活跃子任务的文件：宁可少删，也不误删用户文件。
@@ -4234,7 +4283,7 @@ impl FolderDownloadManager {
         &self,
         folder_id: &str,
         root: &Path,
-        existed_before: Vec<PathBuf>,
+        removed_by_tasks: Vec<PathBuf>,
         temp_files: Vec<PathBuf>,
         root_removable: bool,
     ) {
@@ -4263,7 +4312,7 @@ impl FolderDownloadManager {
             remove_folder_outputs_blocking(
                 &root_owned,
                 &archived,
-                existed_before,
+                removed_by_tasks,
                 &temp_files,
                 root_removable,
             )
@@ -6410,7 +6459,7 @@ mod tests {
     }
 
     /// 删除任务时没删掉的临时文件（句柄未释放）在收尾补删，补删后变空的目录一并清理；
-    /// 删除前存在、删除后消失的文件也算本次删除
+    /// 子任务报告删掉的文件所在目录同样清理
     #[test]
     fn test_folder_outputs_retry_leftover_temp_and_clean_its_dir() {
         let tmp = tempfile::TempDir::new().unwrap();

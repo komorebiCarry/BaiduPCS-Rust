@@ -8,6 +8,7 @@ use baidu_netdisk_rust::{
     config::LogConfig,
     logging,
     server::{self, handlers, websocket},
+    stream,
     web_auth::{self, WebAuthState},
     AppState,
 };
@@ -336,7 +337,17 @@ async fn main() -> anyhow::Result<()> {
 
     // 配置中间件层
     let middleware = ServiceBuilder::new()
-        .layer(TraceLayer::new_for_http()) // HTTP 请求日志
+        // HTTP 请求日志；播放链接里的票据只记前 6 位
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                tracing::debug_span!(
+                    "request",
+                    method = %req.method(),
+                    uri = %stream::redact_uri_for_log(req.uri()),
+                    version = ?req.version(),
+                )
+            }),
+        )
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -771,6 +782,26 @@ async fn main() -> anyhow::Result<()> {
     // 🔥 Web 访问认证 API 路由（使用独立的 WebAuthState；配置类接口需登录，见 web_auth::routes）
     let web_auth_routes = web_auth::web_auth_routes(web_auth_state.clone());
 
+    // 在线播放路由：/api/v1/stream 前缀只在这里出现。签发票据需 Bearer 鉴权；
+    // 播放靠票据自鉴权（<video src> / 外部播放器无法带 Authorization 头），不过 readonly
+    let stream_routes = Router::new()
+        .route(
+            "/ticket",
+            post(stream::handlers::issue_ticket).route_layer(middleware::from_fn_with_state(
+                web_auth_state.clone(),
+                web_auth::web_auth_middleware,
+            )),
+        )
+        .route(
+            "/local-ticket",
+            post(stream::handlers::issue_local_ticket).route_layer(middleware::from_fn_with_state(
+                web_auth_state.clone(),
+                web_auth::web_auth_middleware,
+            )),
+        )
+        .route("/play/:ticket/:filename", get(stream::handlers::play))
+        .with_state(app_state.clone());
+
     // 自动检测前端资源目录
     let frontend_dir = detect_frontend_dir();
     let index_html_path = frontend_dir.join("index.html");
@@ -819,6 +850,7 @@ async fn main() -> anyhow::Result<()> {
     // 构建完整应用
     let app = Router::new()
         .nest("/api/v1", api_routes)
+        .nest("/api/v1/stream", stream_routes)
         .nest("/api/v1/web-auth", web_auth_routes)
         .route("/health", get(health_check))
         .fallback_service(static_service)

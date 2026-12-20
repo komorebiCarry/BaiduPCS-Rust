@@ -1988,6 +1988,7 @@ mod tests {
             db_path: "config/baidu-pcs.db".to_string(),
             wal_flush_interval_ms: 100,
             auto_recover_tasks: true,
+            auto_resume_on_restart: false,
             wal_retention_days: 7,
             history_archive_hour: 2,
             history_archive_minute: 0,

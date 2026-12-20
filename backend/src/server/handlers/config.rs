@@ -268,6 +268,11 @@ pub async fn update_config(
         if raw.get("notification").is_none() {
             new_config.notification = guard.notification.clone();
         }
+        // 设置页提交的是 GET /config 的整份配置（含 stream 段，目前只编辑 progressive_decrypt）；
+        // 旧版前端不含 stream 段：缺省时保留服务端当前值（含手改 app.toml 的自定义值）
+        if raw.get("stream").is_none() {
+            new_config.stream = guard.stream.clone();
+        }
         if let Err(e) = new_config.notification.validate() {
             return Err(ApiError::BadRequest(format!("消息通知配置校验失败: {}", e)));
         }
@@ -287,6 +292,10 @@ pub async fn update_config(
         // 更新内存中的配置
         *guard = new_config.clone();
         crate::notification::apply_config(&new_config.notification);
+        // stream 段里只有边下边解开关能热更新，其余字段绑定了信号量 / 缓存容量，重启后生效
+        app_state
+            .stream
+            .set_progressive_decrypt(new_config.stream.progressive_decrypt);
         (validation_result, proxy_changed)
     };
 

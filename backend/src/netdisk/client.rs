@@ -663,28 +663,35 @@ impl NetdiskClient {
         const MAX_RETRIES: u32 = 3;
         const RETRY_DELAYS: [u64; 3] = [1, 3, 5]; // 指数退避：1秒、3秒、5秒
 
-        // 如果没有 PTOKEN，检查是否有 PANPSC（从浏览器 Cookie 直接粘贴时可能已有）
+        // 没有 PTOKEN（典型：从 pan.baidu.com 复制的 Cookie，PTOKEN 属于 passport 域）时
+        // 走不了完整预热，直接用现有 Cookie 尝试获取 bdstoken。
+        // 不要求必须带 PANPSC：gettemplatevariable 通常仅凭 BDUSS + STOKEN 即可返回 bdstoken。
         if self.user_auth.ptoken.is_none() {
-            if self.user_auth.panpsc.is_some() {
-                info!("PTOKEN 为空，但检测到已有 PANPSC，尝试快捷路径直接获取 bdstoken...");
-                match self.fetch_bdstoken_with_panpsc().await {
-                    Ok(Some(bdstoken)) => {
-                        info!("✅ 快捷路径成功：通过 PANPSC 获取到 bdstoken");
-                        let panpsc = self.user_auth.panpsc.clone();
-                        let stoken = self.user_auth.stoken.clone();
-                        return Ok((panpsc, None, Some(bdstoken), stoken));
-                    }
-                    Ok(None) => {
-                        warn!("快捷路径：PANPSC 已有但 bdstoken 未能提取，跳过预热");
-                    }
-                    Err(e) => {
-                        warn!("快捷路径失败: {}，跳过预热", e);
-                    }
+            info!(
+                "PTOKEN 为空，尝试快捷路径直接获取 bdstoken（PANPSC={}）...",
+                self.user_auth.panpsc.is_some()
+            );
+            match self.fetch_bdstoken_without_ptoken().await {
+                Ok(Some(bdstoken)) => {
+                    info!("✅ 快捷路径成功：获取到 bdstoken");
+                    let panpsc = self.user_auth.panpsc.clone();
+                    let csrf_token = self.user_auth.csrf_token.clone();
+                    let stoken = self.user_auth.stoken.clone();
+                    return Ok((panpsc, csrf_token, Some(bdstoken), stoken));
                 }
-            } else {
-                info!("PTOKEN 为空且无 PANPSC，跳过预热");
+                // 失败必须返回 Err 而不是 Ok((None, ...))：调用方拿到 Ok 会把已保存的
+                // bdstoken 覆盖成 None、刷新 last_warmup_at 并落盘（例如重启时网络抖动一次）
+                Ok(None) => {
+                    warn!("快捷路径：响应中没有 bdstoken");
+                    return Err(anyhow::anyhow!(
+                        "缺少 PTOKEN，且直接获取 bdstoken 失败（响应中没有 bdstoken）"
+                    ));
+                }
+                Err(e) => {
+                    warn!("快捷路径失败: {}", e);
+                    return Err(e.context("缺少 PTOKEN，且直接获取 bdstoken 失败"));
+                }
             }
-            return Ok((None, None, None, None));
         }
 
         // 预热前先验证 BDUSS 是否有效
@@ -789,13 +796,13 @@ impl NetdiskClient {
         info!("已恢复 BDUSS/STOKEN/PTOKEN 到 Cookie Jar");
     }
 
-    /// 在已有 PANPSC 的情况下，直接请求 /api/loginStatus 获取 bdstoken
+    /// 没有 PTOKEN 时，直接用现有 Cookie 请求 /api/loginStatus、/api/gettemplatevariable 获取 bdstoken
     ///
-    /// 当用户从浏览器粘贴了包含 PANPSC 但不含 PTOKEN 的 Cookie 时使用。
-    /// PANPSC 已由 new_with_proxy 加入 cookie jar，直接发起请求即可。
+    /// 当用户从浏览器粘贴了不含 PTOKEN 的 Cookie 时使用。
+    /// BDUSS / STOKEN / PANPSC / csrfToken 已由 new_with_proxy 加入 cookie jar，直接发起请求即可。
     /// 返回 `Ok(Some(bdstoken))` 表示成功，`Ok(None)` 表示响应中没有 bdstoken。
-    async fn fetch_bdstoken_with_panpsc(&self) -> anyhow::Result<Option<String>> {
-        info!("fetch_bdstoken_with_panpsc: 使用已有 PANPSC 请求 bdstoken...");
+    async fn fetch_bdstoken_without_ptoken(&self) -> anyhow::Result<Option<String>> {
+        info!("fetch_bdstoken_without_ptoken: 使用现有 Cookie 请求 bdstoken...");
 
         let ua = &self.web_user_agent;
         let referer = "https://pan.baidu.com/disk/home";
@@ -817,7 +824,8 @@ impl NetdiskClient {
 
         let body = resp.text().await.context("fetch_bdstoken: 读取响应失败")?;
 
-        info!("fetch_bdstoken: /api/loginStatus 响应 = {}", body);
+        // 响应体含 bdstoken 和账号信息，不写入日志
+        debug!("fetch_bdstoken: /api/loginStatus 响应长度 = {}", body.len());
 
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
             if let Some(token) = json["login_info"]["bdstoken"].as_str() {
@@ -853,7 +861,10 @@ impl NetdiskClient {
             .await
             .context("fetch_bdstoken: 读取 gettemplatevariable 响应失败")?;
 
-        info!("fetch_bdstoken: /api/gettemplatevariable 响应 = {}", body2);
+        debug!(
+            "fetch_bdstoken: /api/gettemplatevariable 响应长度 = {}",
+            body2.len()
+        );
 
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body2) {
             if let Some(token) = json["result"]["bdstoken"].as_str() {

@@ -117,6 +117,12 @@ pub struct FolderDownload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
 
+    /// 🔥 是否由用户手动暂停（重启自动继续用，语义同 `TaskMetadata::paused_by_user`）
+    ///
+    /// 只随 `FolderPersisted` 落盘，不进接口返回。
+    #[serde(default, skip)]
+    pub paused_by_user: Option<bool>,
+
     // === 🔥 新增：任务位借调机制相关字段 ===
     /// 固定任务位ID（文件夹主任务位）
     #[serde(skip)]
@@ -267,6 +273,7 @@ impl FolderDownload {
             backup_config_id: None,
             owner_uid: crate::auth::types::Uid::default(),
             failure_reason: None,
+            paused_by_user: Some(false),
             // 任务位借调机制字段初始化
             fixed_slot_id: None,
             borrowed_slot_ids: Vec::new(),

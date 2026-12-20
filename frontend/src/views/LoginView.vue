@@ -18,7 +18,7 @@
         <div class="tips-section">
           <h4>📱 操作步骤</h4>
           <ol>
-            <li>打开百度网盘 APP</li>
+            <li>打开百度网盘 APP（或百度 APP）</li>
             <li>点击"扫一扫"功能</li>
             <li>扫描页面上的二维码</li>
             <li><strong>在 APP 中点击确认登录</strong></li>
@@ -151,7 +151,7 @@
               <el-icon :size="20" color="#409eff">
                 <Camera />
               </el-icon>
-              <span>请使用百度APP扫描二维码登录</span>
+              <span>请使用百度网盘 APP（或百度 APP）扫码登录</span>
             </div>
             <div v-else class="tip-item success">
               <div class="success-header">
@@ -165,7 +165,7 @@
                   <el-icon :size="18" color="#e6a23c">
                     <Warning />
                   </el-icon>
-                  <span>请在手机百度APP中点击"确认登录"</span>
+                  <span>请在手机 APP 中点击"确认登录"</span>
                 </div>
                 <div class="note-item highlight">
                   <el-icon :size="18" color="#e6a23c">
@@ -193,15 +193,19 @@
             <span>如何一键获取完整 Cookie？</span>
           </div>
           <ol class="cookie-steps">
-            <li>浏览器打开 <strong>pan.baidu.com</strong> 并登录账号</li>
+            <li>浏览器登录百度账号后，打开 <strong>passport.baidu.com</strong></li>
             <li>按 <strong>F12</strong> → 切换到 <strong>Network（网络）</strong> 标签页</li>
-            <li>刷新页面，点击列表中任意一个请求（如 <code>netdisk</code> 或 <code>api?...</code>）</li>
+            <li>刷新页面，点击列表中第一个域名为 <code>passport.baidu.com</code> 的请求</li>
             <li>右侧 <strong>Headers → Request Headers</strong> 中找到 <code>cookie</code> 字段</li>
             <li>点击该行右侧的复制按钮，或右键 → 复制值，粘贴到下方即可</li>
           </ol>
           <div class="cookie-tip-note">
             <el-icon :size="13" color="#e6a23c"><Warning /></el-icon>
-            <span>整个 <code>cookie</code> 请求头的值就是所需格式，无需手动整理</span>
+            <span>
+              请从 <code>passport.baidu.com</code> 复制：<code>PTOKEN</code> 只属于这个域名，
+              从 <code>pan.baidu.com</code> 复制的 Cookie 不含它，登录后浏览和下载正常，但创建文件夹、上传等操作可能受限。
+              整个 <code>cookie</code> 请求头的值就是所需格式，无需手动整理
+            </span>
           </div>
         </div>
 
@@ -450,6 +454,12 @@ onMounted(async () => {
   if (!isAddAccountMode.value && authStore.isLoggedIn) {
     router.push('/files')
     return
+  }
+
+  // 直达 / 刷新添加账号页时账号列表还没加载（/login 不在 MainLayout 下），
+  // 横幅会显示"已有 0 个账号"；与生成二维码并行拉取，失败不影响扫码
+  if (isAddAccountMode.value && !authStore.accountsLoaded) {
+    authStore.fetchAccountList().catch(() => {}) // store 内已记录错误
   }
 
   // 生成二维码

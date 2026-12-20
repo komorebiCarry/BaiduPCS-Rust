@@ -2378,6 +2378,37 @@ impl UploadManager {
     // 多账号上传唯一走 BudgetScheduler + per-uid UploadManager，分支唯一保留
     // scheduler 路径，旧的"独立模式"分支无法编译触达。
 
+    /// 用户手动暂停上传任务
+    ///
+    /// 与 `pause_task` 相同，额外持久化 `paused_by_user = true`，
+    /// 使「重启自动继续」跳过该任务。系统暂停（自动备份等）继续走 `pause_task`。
+    pub async fn pause_task_by_user(
+        &self,
+        task_id: &str,
+        skip_try_start_waiting: bool,
+    ) -> Result<()> {
+        self.pause_task_inner(task_id, skip_try_start_waiting, true)
+            .await
+    }
+
+    /// 更新任务的持久化元数据（失败只记日志）
+    async fn update_persisted_metadata(
+        &self,
+        task_id: &str,
+        updater: impl FnOnce(&mut crate::persistence::TaskMetadata),
+    ) {
+        let pm_opt = self.persistence_manager.lock().await.clone();
+        if let Some(pm) = pm_opt {
+            if let Err(e) = crate::persistence::metadata::update_metadata(
+                pm.lock().await.wal_dir(),
+                task_id,
+                updater,
+            ) {
+                warn!("持久化上传任务元数据失败: task_id={}, {}", task_id, e);
+            }
+        }
+    }
+
     /// 暂停上传任务
     ///
     /// # 参数
@@ -2386,6 +2417,16 @@ impl UploadManager {
     ///   - `true`: 跳过（用于批量暂停备份任务时，避免暂停一个任务后立即启动另一个等待任务）
     ///   - `false`: 正常行为，暂停后尝试启动等待队列中的任务
     pub async fn pause_task(&self, task_id: &str, skip_try_start_waiting: bool) -> Result<()> {
+        self.pause_task_inner(task_id, skip_try_start_waiting, false)
+            .await
+    }
+
+    async fn pause_task_inner(
+        &self,
+        task_id: &str,
+        skip_try_start_waiting: bool,
+        by_user: bool,
+    ) -> Result<()> {
         // 🔥 先 clone 出 task / is_paused 的 Arc 再释放 DashMap ref，避免跨 await 持有 shard 锁
         let (task_arc, is_paused) = {
             let task_info = self
@@ -2422,6 +2463,13 @@ impl UploadManager {
                 if let Some(sid) = slot_id {
                     self.task_slot_pool.release_fixed_slot(task_id).await;
                     info!("上传任务 {} 暂停，释放槽位 {}", task_id, sid);
+                }
+
+                // 🔥 先落盘暂停来源，再发事件：避免前端收到暂停后立即「继续」写入的
+                //    Some(false) 被这里迟到的写入覆盖回 Some(true)（与下载 pause_task 一致）
+                if by_user {
+                    self.update_persisted_metadata(task_id, |m| m.paused_by_user = Some(true))
+                        .await;
                 }
 
                 // 🔥 发送状态变更事件
@@ -2482,6 +2530,12 @@ impl UploadManager {
 
                 // 活跃计数 -1（Pending 也算活跃）
                 self.dec_active();
+
+                // 先落盘暂停来源，再发事件（同上）
+                if by_user {
+                    self.update_persisted_metadata(task_id, |m| m.paused_by_user = Some(true))
+                        .await;
+                }
 
                 // 发送状态变更事件
                 self.publish_event(UploadEvent::StatusChanged {
@@ -2566,6 +2620,14 @@ impl UploadManager {
 
         // 🔥 DashMap ref 已释放，安全地执行 async 操作
         self.inc_active();
+
+        // 🔥 继续 = 不再是手动暂停（升级前遗留的上传任务也在这里补上标记）；
+        // 从失败重试时同步把持久化状态拉回 Pending，否则重启时仍按失败处理
+        self.update_persisted_metadata(task_id, |m| {
+            m.set_status(crate::persistence::TaskPersistenceStatus::Pending);
+            m.paused_by_user = Some(false);
+        })
+        .await;
 
         // 🔥 发送状态变更事件
         self.publish_event(UploadEvent::StatusChanged {
@@ -3518,7 +3580,8 @@ impl UploadManager {
     pub async fn batch_pause(&self, task_ids: &[String]) -> Vec<(String, bool, Option<String>)> {
         let mut results = Vec::with_capacity(task_ids.len());
         for id in task_ids {
-            match self.pause_task(id, true).await {
+            // batch_pause 只由「全部暂停」等用户入口调用
+            match self.pause_task_by_user(id, true).await {
                 Ok(_) => results.push((id.clone(), true, None)),
                 Err(e) => results.push((id.clone(), false, Some(e.to_string()))),
             }

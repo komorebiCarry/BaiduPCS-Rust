@@ -1696,6 +1696,7 @@ impl HistoryDbManager {
             // 由上游恢复逻辑按迁移矩阵“分支 C”回填 active_uid。
             owner_uid: row.owner_uid.map(|u| u as u64),
             failure_reason: None,
+            paused_by_user: None,
         })
     }
 
@@ -1741,6 +1742,7 @@ impl HistoryDbManager {
             // 🔥 多账号归属：从列读出
             owner_uid: row.owner_uid.map(|u| u as u64),
             failure_reason: None,
+            paused_by_user: None,
             // 历史库存的是已归档的终态文件夹，不会再走补任务，冲突策略无意义，故不建列
             conflict_strategy: None,
             skipped_count: row.skipped_count.max(0) as u64,
@@ -2111,6 +2113,7 @@ mod tests {
             backup_config_id: None,
             owner_uid: Some(42),
             failure_reason: None,
+            paused_by_user: None,
             conflict_strategy: None,
             skipped_count: 4,
             skipped_size: 3_307_595,

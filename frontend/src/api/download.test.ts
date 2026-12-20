@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { calculateETA, type DownloadTask } from './download'
+import { calculateETA, calculateFolderETA, type DownloadTask } from './download'
 
 function createTask(overrides: Partial<DownloadTask> = {}): DownloadTask {
   return {
@@ -33,5 +33,19 @@ describe('calculateETA', () => {
 
   it('returns zero after all bytes are downloaded', () => {
     expect(calculateETA(createTask({ downloaded_size: 1000, speed: 0 }))).toBe(0)
+  })
+})
+
+describe('calculateFolderETA', () => {
+  it('excludes skipped bytes from the remaining size', () => {
+    expect(calculateFolderETA({ total_size: 1000, downloaded_size: 200, skipped_size: 300 }, 100)).toBe(5)
+  })
+
+  it('returns null while the folder is still being scanned', () => {
+    expect(calculateFolderETA({ total_size: 1000, downloaded_size: 200, scan_completed: false }, 100)).toBeNull()
+  })
+
+  it('returns null when speed is unknown', () => {
+    expect(calculateFolderETA({ total_size: 1000, downloaded_size: 200, scan_completed: true }, 0)).toBeNull()
   })
 })

@@ -68,7 +68,7 @@
         </template>
       </el-table-column>
 
-      <el-table-column label="操作" width="200" align="right">
+      <el-table-column label="操作" width="150" align="right" fixed="right">
         <template #default="{ row }">
           <el-button
               v-if="row.uid !== authStore.activeUid"
