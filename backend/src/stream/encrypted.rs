@@ -4,7 +4,12 @@
 //! 除最后一块外所有块等长时，块 i 的偏移 = 31 + i × (C + 32)，只需按 Range 拉取用到的块。
 //! 历史上加密端发生过 short read 的文件块长不一致，偏移公式失效：靠整体大小校验和逐块的
 //! 块头校验识别出来后拒绝播放（提示下载后观看），绝不输出错位解密的数据。
+//!
+//! 音视频可选「边下边解」（`stream.progressive_decrypt`，默认关闭），见 [`progressive`]。
 
+mod progressive;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
@@ -13,7 +18,7 @@ use base64::Engine;
 use futures::{Stream, StreamExt};
 use tokio_util::bytes::BytesMut;
 use tokio_util::task::AbortOnDropHandle;
-use tracing::info;
+use tracing::{debug, info};
 
 use super::chunk_cache::ChunkCache;
 use super::fetcher::{fetch_range_stream, FetchCtx};
@@ -43,6 +48,8 @@ pub enum EncryptedError {
 /// 由文件头和块 0 块头推出的块布局
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncryptedLayout {
+    /// 文件头里的算法字节（不可信，只用来决定能否试探 AES 边下边解）
+    pub algorithm_byte: u8,
     pub master_nonce: [u8; 12],
     pub original_size: u64,
     pub total_chunks: u32,
@@ -86,6 +93,7 @@ impl EncryptedLayout {
         }
 
         Ok(Self {
+            algorithm_byte: header.algorithm_byte,
             master_nonce: header.master_nonce,
             original_size: header.original_size,
             total_chunks: header.total_chunks,
@@ -188,6 +196,10 @@ pub struct EncryptedMeta {
     candidates: Vec<KeyCandidate>,
     /// 首次 tag 校验通过的 (候选下标, 算法)；之后的块直接使用，不再回退尝试
     confirmed: OnceLock<(usize, EncryptionAlgorithm)>,
+    /// 密钥确认前，边下边解可以试探 candidates[0] + AES（见 [`Self::with_hinted_first`]）
+    hinted_first: bool,
+    /// 边下边解出现过无法解释的 tag 校验失败：此文件之后只走先校验后输出
+    progressive_disabled: AtomicBool,
 }
 
 impl EncryptedMeta {
@@ -196,28 +208,92 @@ impl EncryptedMeta {
             layout,
             candidates,
             confirmed: OnceLock::new(),
+            hinted_first: false,
+            progressive_disabled: AtomicBool::new(false),
         }
+    }
+
+    /// candidates[0] 是 snapshot 记录的密钥版本时调用：文件头写的是 AES 时数据一定是 AES
+    /// （历史 bug 只会把配置的 ChaCha 写进头而数据仍是 AES，反过来不会），
+    /// 首个请求不必等整块校验就能边下边解；猜错只会让这一次播放断流，随后回退确认正确密钥
+    pub fn with_hinted_first(mut self, hinted: bool) -> Self {
+        self.hinted_first = hinted
+            && !self.candidates.is_empty()
+            && self.layout.algorithm_byte == EncryptionAlgorithm::Aes256Gcm as u8;
+        self
     }
 
     pub fn has_candidates(&self) -> bool {
         !self.candidates.is_empty()
     }
 
-    /// 校验块头并解密块 i；`data` 为块头 + 密文。CPU 密集，调用方放进 `spawn_blocking`
-    pub fn decrypt(&self, i: u32, data: &[u8]) -> Result<Vec<u8>, EncryptedError> {
+    fn key(&self, k: usize) -> &[u8; 32] {
+        &self.candidates[k].key
+    }
+
+    fn confirmed_choice(&self) -> Option<(usize, EncryptionAlgorithm)> {
+        self.confirmed.get().copied()
+    }
+
+    fn confirm(&self, k: usize, algorithm: EncryptionAlgorithm) {
+        if self.confirmed.set((k, algorithm)).is_ok() {
+            info!(
+                "加密文件密钥已确认: key_version={}, algorithm={:?}",
+                self.candidates[k].key_version, algorithm
+            );
+        }
+    }
+
+    /// 边下边解用的 (候选下标, 算法, 是否试探)；没有可用密钥或已关闭时为 None
+    fn stream_key(&self) -> Option<(usize, EncryptionAlgorithm, bool)> {
+        if self.progressive_disabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        match self.confirmed_choice() {
+            Some((k, algorithm)) => Some((k, algorithm, false)),
+            None if self.hinted_first => Some((0, EncryptionAlgorithm::Aes256Gcm, true)),
+            None => None,
+        }
+    }
+
+    fn disable_progressive(&self) {
+        self.progressive_disabled.store(true, Ordering::Relaxed);
+    }
+
+    /// 校验块头与长度，返回 (nonce, 密文)
+    fn split_chunk<'a>(
+        &self,
+        i: u32,
+        data: &'a [u8],
+    ) -> Result<([u8; 12], &'a [u8]), EncryptedError> {
         let hdr_len = CHUNK_HEADER_LEN as usize;
         self.layout
             .verify_chunk_header(i, data.get(..hdr_len).unwrap_or_default())?;
         if data.len() as u64 != CHUNK_OVERHEAD + self.layout.plain_len(i) {
             return Err(EncryptedError::Corrupt(i));
         }
-        let nonce: [u8; 12] = data[..12].try_into().unwrap();
-        let ciphertext = &data[hdr_len..];
+        Ok((data[..12].try_into().unwrap(), &data[hdr_len..]))
+    }
 
-        if let Some(&(k, algorithm)) = self.confirmed.get() {
-            return decrypt_chunk(algorithm, &self.candidates[k].key, &nonce, ciphertext)
-                .map_err(|_| EncryptedError::Corrupt(i));
+    /// 只用指定的密钥和算法解密块 i
+    fn decrypt_as(
+        &self,
+        i: u32,
+        data: &[u8],
+        k: usize,
+        algorithm: EncryptionAlgorithm,
+    ) -> Result<Vec<u8>, EncryptedError> {
+        let (nonce, ciphertext) = self.split_chunk(i, data)?;
+        decrypt_chunk(algorithm, self.key(k), &nonce, ciphertext)
+            .map_err(|_| EncryptedError::Corrupt(i))
+    }
+
+    /// 校验块头并解密块 i；`data` 为块头 + 密文。CPU 密集，调用方放进 `spawn_blocking`
+    pub fn decrypt(&self, i: u32, data: &[u8]) -> Result<Vec<u8>, EncryptedError> {
+        if let Some((k, algorithm)) = self.confirmed_choice() {
+            return self.decrypt_as(i, data, k, algorithm);
         }
+        let (nonce, ciphertext) = self.split_chunk(i, data)?;
         // 文件头的算法字节不可信（历史文件头写的是配置值，数据实际是 AES）：先全部试 AES，再试 ChaCha
         for algorithm in [
             EncryptionAlgorithm::Aes256Gcm,
@@ -225,12 +301,7 @@ impl EncryptedMeta {
         ] {
             for (k, candidate) in self.candidates.iter().enumerate() {
                 if let Ok(plain) = decrypt_chunk(algorithm, &candidate.key, &nonce, ciphertext) {
-                    if self.confirmed.set((k, algorithm)).is_ok() {
-                        info!(
-                            "加密文件密钥已确认: key_version={}, algorithm={:?}",
-                            candidate.key_version, algorithm
-                        );
-                    }
+                    self.confirm(k, algorithm);
                     return Ok(plain);
                 }
             }
@@ -268,11 +339,29 @@ pub struct EncryptedCtx {
     pub fetch: Arc<FetchCtx>,
     pub meta: Arc<EncryptedMeta>,
     pub cache: Arc<ChunkCache>,
+    /// 允许边下边解：只有开启了 `stream.progressive_decrypt` 的音视频播放才为 true
+    pub progressive: bool,
+}
+
+impl EncryptedCtx {
+    fn stream_key(&self) -> Option<(usize, EncryptionAlgorithm, bool)> {
+        self.progressive.then(|| self.meta.stream_key()).flatten()
+    }
+
+    fn chunk_key(&self, i: u32) -> super::chunk_cache::ChunkKey {
+        (self.fetch.uid, self.fetch.fs_id, i)
+    }
+
+    /// 块 i 会不会边下边解输出（未缓存且有可用密钥）。为 true 时调用方不必先取首块，
+    /// 直接发响应头即可
+    pub fn will_stream_progressively(&self, i: u32) -> bool {
+        self.stream_key().is_some() && self.cache.get(&self.chunk_key(i)).is_none()
+    }
 }
 
 /// 取明文块 i：先查缓存；同一块的并发请求只拉取、解密一次
 pub async fn load_chunk(ctx: Arc<EncryptedCtx>, i: u32) -> Result<Bytes> {
-    let key = (ctx.fetch.uid, ctx.fetch.fs_id, i);
+    let key = ctx.chunk_key(i);
     let c = ctx.clone();
     ctx.cache
         .get_or_load(key, move || async move {
@@ -295,16 +384,21 @@ struct PlainState {
     first: Option<Bytes>,
     /// 后台预取的下一块；流被 drop（seek / 关闭）时随之取消
     prefetch: Option<AbortOnDropHandle<Result<Bytes>>>,
+    /// 正在边下边解输出的块
+    progressive: Option<futures::stream::BoxStream<'static, Result<Bytes>>>,
     failed: bool,
 }
 
-/// 按顺序输出明文闭区间 `[start, end]`；`first` 是已经取到的首块（块 `start / C`）。
-/// 输出当前块时后台预取下一块，出错后结束整个流
+/// 按顺序输出明文闭区间 `[start, end]`；`first` 是已经取到的首块（块 `start / C`），没有则自行获取。
+///
+/// 每块依次：缓存命中 → 等后台预取 → 边下边解（允许时）→ 整块下载校验后输出。
+/// 整块输出时后台预取下一块；下一块会边下边解时不预取（起播只差一次请求延迟，
+/// 预取反而和当前块抢带宽）。出错后结束整个流
 pub fn plain_range_stream(
     ctx: Arc<EncryptedCtx>,
     start: u64,
     end: u64,
-    first: Bytes,
+    first: Option<Bytes>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     let layout = &ctx.meta.layout;
     let state = PlainState {
@@ -313,41 +407,76 @@ pub fn plain_range_stream(
         ctx,
         start,
         end,
-        first: Some(first),
+        first,
         prefetch: None,
+        progressive: None,
         failed: false,
     };
+    fn io_err(e: anyhow::Error) -> std::io::Error {
+        std::io::Error::other(format!("{:#}", e))
+    }
     futures::stream::unfold(state, |mut st| async move {
-        if st.failed || st.next > st.last {
-            return None;
-        }
-        let i = st.next;
-        let chunk = match (st.first.take(), st.prefetch.take()) {
-            (Some(chunk), _) => Ok(chunk),
-            (None, Some(task)) => task
-                .await
-                .unwrap_or_else(|e| Err(anyhow!("预取任务异常结束: {}", e))),
-            (None, None) => load_chunk(st.ctx.clone(), i).await,
-        };
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(e) => {
-                st.failed = true;
-                return Some((Err(std::io::Error::other(format!("{:#}", e))), st));
+        loop {
+            if st.failed {
+                return None;
             }
-        };
-        if i < st.last {
-            st.prefetch = Some(AbortOnDropHandle::new(tokio::spawn(load_chunk(
-                st.ctx.clone(),
-                i + 1,
-            ))));
-        }
-        st.next = i + 1;
+            if let Some(stream) = st.progressive.as_mut() {
+                match stream.next().await {
+                    Some(Ok(part)) => return Some((Ok(part), st)),
+                    Some(Err(e)) => {
+                        st.failed = true;
+                        return Some((Err(io_err(e)), st));
+                    }
+                    None => {
+                        st.progressive = None;
+                        continue;
+                    }
+                }
+            }
+            if st.next > st.last {
+                return None;
+            }
+            let i = st.next;
+            st.next = i + 1;
+            let layout = &st.ctx.meta.layout;
+            let base = layout.plain_start(i);
+            let from = st.start.max(base) - base;
+            let to = st.end.min(base + layout.plain_len(i) - 1) - base;
 
-        let base = st.ctx.meta.layout.plain_start(i);
-        let from = (st.start.max(base) - base) as usize;
-        let to = (st.end.min(base + chunk.len() as u64 - 1) - base) as usize;
-        Some((Ok(chunk.slice(from..=to)), st))
+            let chunk = if let Some(chunk) = st.first.take() {
+                Ok(chunk)
+            } else if let Some(task) = st.prefetch.take() {
+                task.await
+                    .unwrap_or_else(|e| Err(anyhow!("预取任务异常结束: {}", e)))
+            } else if let Some(chunk) = st.ctx.cache.get(&st.ctx.chunk_key(i)) {
+                Ok(chunk)
+            } else if let Some((k, algorithm, tentative)) = st.ctx.stream_key() {
+                debug!(
+                    "边下边解: fs_id={}, 块={}, 试探密钥={}",
+                    st.ctx.fetch.fs_id, i, tentative
+                );
+                let stream =
+                    progressive::chunk_stream(st.ctx.clone(), i, from, to, k, algorithm, tentative);
+                st.progressive = Some(stream.boxed());
+                continue;
+            } else {
+                load_chunk(st.ctx.clone(), i).await
+            };
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    st.failed = true;
+                    return Some((Err(io_err(e)), st));
+                }
+            };
+            if i < st.last && !st.ctx.will_stream_progressively(i + 1) {
+                st.prefetch = Some(AbortOnDropHandle::new(tokio::spawn(load_chunk(
+                    st.ctx.clone(),
+                    i + 1,
+                ))));
+            }
+            return Some((Ok(chunk.slice(from as usize..=to as usize)), st));
+        }
     })
 }
 
@@ -675,6 +804,7 @@ pub(crate) mod tests {
             fetch,
             meta: Arc::new(meta),
             cache: Arc::new(ChunkCache::new(8 * 1024 * 1024)),
+            progressive: false,
         });
 
         for (s, e) in [
@@ -687,7 +817,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let mut out = Vec::new();
-            let mut stream = Box::pin(plain_range_stream(ctx.clone(), s, e, first));
+            let mut stream = Box::pin(plain_range_stream(ctx.clone(), s, e, Some(first)));
             while let Some(part) = stream.next().await {
                 out.extend_from_slice(&part.unwrap());
             }
@@ -721,6 +851,7 @@ pub(crate) mod tests {
             fetch,
             meta: Arc::new(meta),
             cache: Arc::new(ChunkCache::new(0)),
+            progressive: false,
         });
         let err = load_chunk(ctx, 1).await.unwrap_err();
         assert_eq!(

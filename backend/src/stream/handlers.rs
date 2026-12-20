@@ -235,6 +235,8 @@ async fn load_encrypted_chunk(
         fetch,
         meta,
         cache: state.stream.chunk_cache.clone(),
+        // 整块加载，先校验后输出
+        progressive: false,
     });
     let result = load_chunk(ctx, i).await;
     if let Err(e) = &result {
@@ -542,7 +544,7 @@ async fn play_remote(
             .unwrap();
     };
 
-    // 加密文件：首块在发响应头之前取到，密钥 / 块不规整等错误能以状态码返回
+    // 加密文件：整块路径下首块在发响应头之前取到，密钥 / 块不规整等错误能以状态码返回
     let meta = match state
         .stream
         .encrypted_meta(
@@ -566,22 +568,33 @@ async fn play_remote(
             )),
         );
     }
-    let first_idx = meta.layout.chunk_index(start);
-    let first = match load_encrypted_chunk(state, fetch.clone(), meta.clone(), first_idx).await {
-        Ok(chunk) => chunk,
-        Err(e) => return encrypted_error_response(ticket_id, e),
-    };
     let ctx = Arc::new(EncryptedCtx {
         fetch,
         meta,
         cache: state.stream.chunk_cache.clone(),
+        progressive: state.stream.progressive_decrypt && is_audio_video(&ticket.mime),
     });
+    let first_idx = ctx.meta.layout.chunk_index(start);
+    // 边下边解时不等首块，直接发响应头（之后的错误只能以断流体现）
+    let first = if ctx.will_stream_progressively(first_idx) {
+        None
+    } else {
+        match load_encrypted_chunk(state, ctx.fetch.clone(), ctx.meta.clone(), first_idx).await {
+            Ok(chunk) => Some(chunk),
+            Err(e) => return encrypted_error_response(ticket_id, e),
+        }
+    };
     // 会话许可证随响应体存活：浏览器断开 / seek 时释放
     let body = plain_range_stream(ctx, start, end, first).map(move |item| {
         let _session = &session;
         item
     });
     builder.body(Body::from_stream(body)).unwrap()
+}
+
+/// 边下边解只用于音视频：图片 / PDF / 文本预览必须先校验后输出（见 stream::encrypted::progressive）
+fn is_audio_video(mime: &str) -> bool {
+    mime.starts_with("video/") || mime.starts_with("audio/")
 }
 
 /// 等加密播放许可证的时长：连续拖动进度条时，旧连接断开可能比新的 Range 请求晚几十毫秒到；
@@ -796,6 +809,20 @@ mod tests {
         assert!(acquire_session(&sessions, Duration::from_millis(50))
             .await
             .is_none());
+    }
+
+    #[test]
+    fn test_progressive_only_for_audio_video() {
+        assert!(is_audio_video("video/mp4"));
+        assert!(is_audio_video("audio/flac"));
+        for mime in [
+            "image/png",
+            "application/pdf",
+            "text/plain; charset=utf-8",
+            "",
+        ] {
+            assert!(!is_audio_video(mime), "{mime}");
+        }
     }
 
     #[test]

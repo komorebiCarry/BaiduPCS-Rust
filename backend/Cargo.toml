@@ -31,6 +31,10 @@ hex = "0.4"
 base64 = "0.21"
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
+# 边下边解：与 aes-gcm / chacha20poly1305 同源的底层流密码（stream::encrypted::progressive）
+aes = "0.8"
+ctr = "0.9"
+chacha20 = "0.9"
 rand = "0.8"
 argon2 = "0.5"
 

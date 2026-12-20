@@ -105,6 +105,10 @@ pub struct StreamConfig {
     /// 解密块 LRU 缓存总量（MB），0 表示不缓存
     #[serde(default = "default_stream_decrypted_cache_mb")]
     pub decrypted_cache_mb: usize,
+    /// 加密音视频边下边解：不等整块下完校验就先输出，起播从「下完一整块（约 16MB）」降到秒级。
+    /// 代价是 tag 校验前未认证的明文已经发给浏览器（被篡改时最坏花屏一帧后断流），默认关闭
+    #[serde(default)]
+    pub progressive_decrypt: bool,
 }
 
 fn default_stream_max_upstream_connections() -> usize {
@@ -135,6 +139,7 @@ impl Default for StreamConfig {
             locate_rate_per_minute: default_stream_locate_rate_per_minute(),
             max_sessions: default_stream_max_sessions(),
             decrypted_cache_mb: default_stream_decrypted_cache_mb(),
+            progressive_decrypt: false,
         }
     }
 }

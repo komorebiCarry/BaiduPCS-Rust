@@ -37,6 +37,8 @@ pub struct StreamService {
     pub chunk_cache: Arc<chunk_cache::ChunkCache>,
     /// 同时进行的加密播放请求上限
     pub encrypted_sessions: Arc<Semaphore>,
+    /// 加密音视频是否边下边解（`stream.progressive_decrypt`）
+    pub progressive_decrypt: bool,
     /// 加密文件的块布局与密钥，按 (uid, fs_id) single-flight 初始化
     encrypted_metas: dashmap::DashMap<
         link_cache::LinkKey,
@@ -60,6 +62,7 @@ impl StreamService {
                 config.decrypted_cache_mb.saturating_mul(1024 * 1024),
             )),
             encrypted_sessions: Arc::new(Semaphore::new(config.max_sessions.max(1))),
+            progressive_decrypt: config.progressive_decrypt,
             encrypted_metas: dashmap::DashMap::new(),
         }
     }
@@ -75,9 +78,12 @@ impl StreamService {
         let cell = self.encrypted_metas.entry(fetch.key()).or_default().clone();
         cell.get_or_try_init(|| async {
             let candidates = encrypted::key_candidates(key_store.as_deref(), key_version);
+            // snapshot 记录的版本确实在候选里排第一时，边下边解可以先试探它
+            let hinted =
+                key_version.is_some() && candidates.first().map(|c| c.key_version) == key_version;
             encrypted::open_meta(fetch.clone(), cipher_size, candidates)
                 .await
-                .map(Arc::new)
+                .map(|meta| Arc::new(meta.with_hinted_first(hinted)))
         })
         .await
         .cloned()

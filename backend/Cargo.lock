@@ -185,8 +185,9 @@ dependencies = [
 
 [[package]]
 name = "baidu-netdisk-rust"
-version = "2.4.2"
+version = "2.1.6"
 dependencies = [
+ "aes",
  "aes-gcm",
  "anyhow",
  "argon2",
@@ -195,8 +196,10 @@ dependencies = [
  "axum",
  "base64 0.21.7",
  "bit-set 0.5.3",
+ "chacha20",
  "chacha20poly1305",
  "chrono",
+ "ctr",
  "dashmap",
  "dunce",
  "futures",
