@@ -277,6 +277,7 @@ describe('FilesView 右键菜单', () => {
           ShareDialog: true,
           ShareDirectDownloadDialog: true,
           NetdiskFolderPickerModal: true,
+          FilePreviewDialog: true,
         },
       },
     })
@@ -373,8 +374,78 @@ describe('FilesView 右键菜单', () => {
     await nextTick()
 
     const disabled = menuItems().filter((el) => el.classList.contains('is-disabled')).map((el) => el.textContent?.trim())
-    expect(disabled).toEqual(['复制到...', '移动到...', '重命名'])
+    expect(disabled).toEqual(['预览', '复制到...', '移动到...', '重命名'])
 
+    wrapper.unmount()
+  })
+
+  it('单个可预览文件右键置顶"预览"/"播放"，点击打开预览弹窗', async () => {
+    const wrapper = mountFilesView()
+    await nextTick()
+
+    const video = makeFile({ fs_id: 5, path: '/docs/v.mp4', server_filename: 'v.mp4' })
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowContextMenu(video, null, contextEvent())
+    await nextTick()
+    expect(menuLabels()[0]).toBe('播放')
+
+    clickMenuItem('播放')
+    await nextTick()
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(true)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewFile.fs_id).toBe(5)
+
+    wrapper.unmount()
+  })
+
+  it('不可预览的类型不显示预览项', async () => {
+    const wrapper = mountFilesView()
+    await nextTick()
+
+    const exe = makeFile({ path: '/docs/setup.exe', server_filename: 'setup.exe' })
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowContextMenu(exe, null, contextEvent())
+    await nextTick()
+    expect(menuLabels()).not.toContain('预览')
+    expect(menuLabels()).not.toContain('播放')
+
+    wrapper.unmount()
+  })
+
+  it('桌面端双击文件行打开预览；文件夹与加密文件不打开', async () => {
+    const wrapper = mountFilesView()
+    await nextTick()
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowDblClick(makeFile({ fs_id: 2, path: '/d', server_filename: 'd', isdir: 1 }))
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowDblClick(makeFile({ is_encrypted: true, original_name: 'secret.txt' }))
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowDblClick(makeFile())
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(true)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewFile.path).toBe('/docs/a.txt')
+
+    wrapper.unmount()
+  })
+
+  it('预览弹窗的 uid 是打开时的快照，之后切换账号不跟着变', async () => {
+    const wrapper = mountFilesView()
+    await nextTick()
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.openPreview(makeFile())
+    auth.activeUid = 2
+    await nextTick()
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewUid).toBe(1)
+
+    auth.activeUid = 1
     wrapper.unmount()
   })
 
@@ -426,7 +497,7 @@ describe('FilesView 右键菜单', () => {
       wrapper.vm.handleRowContextMenu(file, null, contextEvent())
       await nextTick()
       expect(menuLabels()).toEqual([
-        '下载', '用其他账号下载...', '分享', '复制到...', '移动到...', '复制/移动到其他账号...', '重命名', '删除',
+        '预览', '下载', '用其他账号下载...', '分享', '复制到...', '移动到...', '复制/移动到其他账号...', '重命名', '删除',
       ])
 
       clickMenuItem('复制/移动到其他账号...')
@@ -470,7 +541,7 @@ describe('FilesView 右键菜单', () => {
       await nextTick()
 
       const disabled = menuItems().filter((el) => el.classList.contains('is-disabled')).map((el) => el.textContent?.trim())
-      expect(disabled).toEqual(['用其他账号下载...', '复制到...', '移动到...', '复制/移动到其他账号...', '重命名'])
+      expect(disabled).toEqual(['预览', '用其他账号下载...', '复制到...', '移动到...', '复制/移动到其他账号...', '重命名'])
 
       wrapper.unmount()
     })
@@ -556,6 +627,7 @@ describe('FilesView 复制/移动同名冲突', () => {
           ShareDialog: true,
           ShareDirectDownloadDialog: true,
           NetdiskFolderPickerModal: true,
+          FilePreviewDialog: true,
         },
       },
     })
@@ -679,6 +751,7 @@ describe('FilesView 目录记忆与定位', () => {
           ShareDialog: true,
           ShareDirectDownloadDialog: true,
           NetdiskFolderPickerModal: true,
+          FilePreviewDialog: true,
         },
       },
     })
@@ -885,6 +958,7 @@ describe('FilesView 新建文件夹/重命名 回车提交', () => {
           ShareDialog: true,
           ShareDirectDownloadDialog: true,
           NetdiskFolderPickerModal: true,
+          FilePreviewDialog: true,
         },
       },
     })

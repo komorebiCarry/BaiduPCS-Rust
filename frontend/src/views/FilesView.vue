@@ -205,6 +205,7 @@
           row-key="fs_id"
           style="width: 100%"
           @row-click="handleRowClick"
+          @row-dblclick="handleRowDblClick"
           @row-contextmenu="handleRowContextMenu"
           @selection-change="handleSelectionChange"
           @sort-change="handleSortChange"
@@ -456,6 +457,13 @@
         @finished="handleCrossAccountFinished"
     />
 
+    <!-- 在线预览 / 播放 -->
+    <FilePreviewDialog
+        v-model="previewVisible"
+        :file="previewFile"
+        :uid="previewUid"
+    />
+
     <!-- 文件右键菜单 -->
     <FileContextMenu
         v-model="contextMenuVisible"
@@ -601,6 +609,8 @@ import FileContextMenu, {type ContextMenuItem} from '@/components/FileContextMen
 import FileConflictDialog, {type ConflictChoice, type ConflictEntry} from '@/components/FileConflictDialog.vue'
 import CrossAccountTransferDialog from '@/components/CrossAccountTransferDialog.vue'
 import FileTypeIcon from '@/components/FileTypeIcon.vue'
+import FilePreviewDialog from '@/components/FilePreviewDialog.vue'
+import {getPreviewInfo, isMediaKind} from '@/utils/previewKind'
 import type {CrossAccountJob, CrossAccountMode} from '@/api/crossAccount'
 import {useAuthStore} from '@/stores/auth'
 import {useUiPrefsStore} from '@/stores/uiPrefs'
@@ -617,6 +627,8 @@ import {
   Switch as SwitchIcon,
   Refresh as RefreshIcon,
   Upload as UploadIcon,
+  VideoPlay as VideoPlayIcon,
+  View as ViewIcon,
 } from '@element-plus/icons-vue'
 import {useIsMobile} from '@/utils/responsive'
 import {createDownload, createFolderDownload, createBatchDownload, type BatchDownloadItem, type DownloadConflictStrategy} from '@/api/download'
@@ -908,7 +920,41 @@ function handleRowClick(row: FileItem) {
   if (row.isdir === 1) {
     // 进入目录
     navigateToDir(row.path)
+  } else if (isMobile.value && canPreview(row)) {
+    // 移动端卡片：点文件直接预览（桌面端单击不打开，避免误触，改为双击）
+    openPreview(row)
   }
+}
+
+// 桌面端双击文件行：预览
+function handleRowDblClick(row: FileItem) {
+  if (row.isdir === 0 && canPreview(row)) {
+    openPreview(row)
+  }
+}
+
+// =====================================================
+// 在线预览 / 播放
+// =====================================================
+
+const previewVisible = ref(false)
+const previewFile = ref<FileItem | null>(null)
+/** 打开预览时快照文件所属账号：弹窗开着时切换账号，不能拿新账号去签发旧文件的票据 */
+const previewUid = ref<number | null>(null)
+
+/** 按显示名（加密文件用原始名）判断类型是否可预览；加密文件在 openPreview 里提示暂不支持 */
+function canPreview(file: FileItem): boolean {
+  return file.isdir === 0 && getPreviewInfo(getDisplayName(file)).kind !== 'unsupported'
+}
+
+function openPreview(file: FileItem) {
+  if (file.is_encrypted) {
+    ElMessage.warning('加密文件暂不支持在线预览')
+    return
+  }
+  previewFile.value = file
+  previewUid.value = authStore.activeUid
+  previewVisible.value = true
 }
 
 // 行样式
@@ -2181,6 +2227,16 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   if (single?.isdir === 1) {
     items.push({ key: 'open', label: '打开', icon: FolderOpenedIcon })
   }
+  if (single && canPreview(single)) {
+    const media = isMediaKind(getPreviewInfo(getDisplayName(single)).kind)
+    items.push({
+      key: 'preview',
+      label: media ? '播放' : '预览',
+      icon: media ? VideoPlayIcon : ViewIcon,
+      disabled: single.is_encrypted,
+      disabledReason: '加密文件暂不支持在线预览',
+    })
+  }
   if (single && isSearchMode.value) {
     items.push({ key: 'open-parent', label: '打开所在目录', icon: FolderIcon })
   }
@@ -2277,6 +2333,9 @@ function handleContextMenuSelect(key: string) {
       break
     case 'open-parent':
       navigateToDir(dirname(first.path))
+      break
+    case 'preview':
+      openPreview(first)
       break
     case 'download':
       void downloadFiles(targets)

@@ -16,6 +16,7 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use reqwest::{Client, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 use super::link_cache::{LinkCache, LinkKey};
@@ -88,7 +89,7 @@ pub fn split_range(start: u64, end: u64, first: u64, sub: u64) -> Vec<(u64, u64)
 /// 按顺序输出 `[start, end]` 的字节流
 ///
 /// 首个子请求边收边转发（播放器尽快拿到文件头 / moov），期间后续子请求照常预读；
-/// 之后的子请求整块缓冲后按顺序输出，同时最多 `prefetch_depth` 个在途。
+/// 之后的子请求在独立任务里整块拉完后按顺序输出，同时最多 `prefetch_depth` 个在途。
 pub fn fetch_range_stream(
     ctx: Arc<FetchCtx>,
     start: u64,
@@ -102,8 +103,18 @@ pub fn fetch_range_stream(
     let mut rest = Box::pin(
         futures::stream::iter(ranges.into_iter().enumerate())
             .map(move |(i, (s, e))| {
+                // 预读块在独立任务里跑完：请求一结束就释放上游许可证，不依赖响应体是否被继续消费。
+                // 不能直接把 future 放进 buffered——peek 槽占满或浏览器缓冲满了停止读取时，
+                // 在途的 future 不再被 poll，会一直攥着许可证，几个暂停的播放就能耗尽许可证、卡死其它播放。
+                // 句柄随流 drop 时中止任务（seek / 关闭弹窗）
                 let ctx = ctx.clone();
-                async move { fetch_one(&ctx, i + 1, s, e).await }
+                let task = AbortOnDropHandle::new(tokio::spawn(async move {
+                    fetch_one(&ctx, i + 1, s, e).await
+                }));
+                async move {
+                    task.await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("预读任务异常结束: {}", e)))
+                }
             })
             .buffered(depth)
             .boxed()
@@ -116,17 +127,19 @@ pub fn fetch_range_stream(
             return Poll::Ready(None);
         }
         let item = match first.as_mut() {
-            Some(f) => {
-                // 首块透传期间也推动后续子请求的预读（结果暂存在 peek 槽里）
-                let _ = rest.as_mut().poll_peek(cx);
-                match f.poll_next_unpin(cx) {
-                    Poll::Ready(None) => {
-                        first = None;
-                        rest.as_mut().poll_next(cx)
-                    }
-                    other => other,
+            // 先 poll 首块、再推动预读：上游许可证和链接缓存的 key 锁都按排队顺序分配，
+            // 预读块先排队会让 512KB 首块排在 4–5MB 的预读块后面，抵消低首字节延迟
+            Some(f) => match f.poll_next_unpin(cx) {
+                Poll::Ready(None) => {
+                    first = None;
+                    rest.as_mut().poll_next(cx)
                 }
-            }
+                other => {
+                    // 首块透传期间也推动后续子请求的预读（结果暂存在 peek 槽里）
+                    let _ = rest.as_mut().poll_peek(cx);
+                    other
+                }
+            },
             None => rest.as_mut().poll_next(cx),
         };
         // 出错后结束整个流：不能跳过缺口继续输出后面的数据
@@ -447,21 +460,30 @@ mod tests {
         assert_eq!(sub_request_size(VipType::Svip), MAX_RANGE_REQUEST_SIZE);
     }
 
+    /// 按到达顺序记录的 Range 起点
+    type RangeStarts = Arc<std::sync::Mutex<Vec<u64>>>;
+
     /// 本地模拟 CDN：`/good` 正常响应 Range；`/flaky` 第一次请求只发一部分就断开，之后正常
+    /// 返回 (地址, flaky 命中次数, Range 起点记录)
     async fn spawn_fake_cdn(
         payload: Arc<Vec<u8>>,
-    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>, RangeStarts) {
         use axum::extract::{Path, State};
         use axum::http::{header, HeaderMap};
         use axum::response::Response;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let flaky_hits = Arc::new(AtomicUsize::new(0));
+        let range_starts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let app = axum::Router::new()
             .route(
                 "/:name",
                 axum::routing::get(
-                    |State((payload, flaky_hits)): State<(Arc<Vec<u8>>, Arc<AtomicUsize>)>,
+                    |State((payload, flaky_hits, range_starts)): State<(
+                        Arc<Vec<u8>>,
+                        Arc<AtomicUsize>,
+                        RangeStarts,
+                    )>,
                      Path(name): Path<String>,
                      headers: HeaderMap| async move {
                         let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
@@ -470,6 +492,7 @@ mod tests {
                         else {
                             panic!("测试只发单区间 Range: {:?}", range);
                         };
+                        range_starts.lock().unwrap().push(start);
                         let body = payload[start as usize..=end as usize].to_vec();
                         let truncate =
                             name == "flaky" && flaky_hits.fetch_add(1, Ordering::SeqCst) == 0;
@@ -494,14 +517,18 @@ mod tests {
                     },
                 ),
             )
-            .with_state((payload, flaky_hits.clone()));
+            .with_state((payload, flaky_hits.clone(), range_starts.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{}", addr), flaky_hits)
+        (format!("http://{}", addr), flaky_hits, range_starts)
     }
 
     fn test_ctx(base: &str, names: &[&str]) -> Arc<FetchCtx> {
+        test_ctx_with_permits(base, names, 8)
+    }
+
+    fn test_ctx_with_permits(base: &str, names: &[&str], permits: usize) -> Arc<FetchCtx> {
         let uid = Uid::new(1);
         let links = Arc::new(LinkCache::new(10));
         links.seed_for_test(
@@ -518,7 +545,7 @@ mod tests {
             ),
             http: Client::new(),
             links,
-            upstream_permits: Arc::new(Semaphore::new(8)),
+            upstream_permits: Arc::new(Semaphore::new(permits)),
             sub_size: 1024 * 1024,
             prefetch_depth: 2,
             link_offset: 0,
@@ -545,7 +572,7 @@ mod tests {
     #[tokio::test]
     async fn test_stream_full_and_partial_ranges() {
         let payload = payload();
-        let (base, _) = spawn_fake_cdn(payload.clone()).await;
+        let (base, _, _) = spawn_fake_cdn(payload.clone()).await;
         let ctx = test_ctx(&base, &["good"]);
 
         let len = payload.len() as u64;
@@ -564,12 +591,47 @@ mod tests {
     #[tokio::test]
     async fn test_first_passthrough_recovers_from_mid_stream_cut() {
         let payload = payload();
-        let (base, flaky_hits) = spawn_fake_cdn(payload.clone()).await;
+        let (base, flaky_hits, _) = spawn_fake_cdn(payload.clone()).await;
         let ctx = test_ctx(&base, &["flaky", "good"]);
 
         let len = payload.len() as u64;
         assert_eq!(collect(ctx, 0, len - 1).await, *payload);
         // 首块确实走了一次被截断的请求，随后又从断点重拉
         assert!(flaky_hits.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    /// 上游许可证只有 1 个时，首块必须先拿到许可证：CDN 收到的第一个请求是首块
+    #[tokio::test]
+    async fn test_first_chunk_gets_permit_before_prefetch() {
+        let payload = payload();
+        let (base, _, range_starts) = spawn_fake_cdn(payload.clone()).await;
+        let ctx = test_ctx_with_permits(&base, &["good"], 1);
+
+        let (s, e) = (1000u64, payload.len() as u64 - 1);
+        assert_eq!(collect(ctx, s, e).await, payload[s as usize..]);
+        let starts = range_starts.lock().unwrap().clone();
+        assert_eq!(starts.first(), Some(&s), "请求顺序: {starts:?}");
+    }
+
+    /// 一个播放读完首块后不再读取（浏览器缓冲满 / 暂停）：它的预读不能攥着许可证，
+    /// 另一个播放仍要能拿到许可证并完成
+    #[tokio::test]
+    async fn test_stalled_consumer_does_not_starve_other_streams() {
+        let payload = payload();
+        let (base, _, _) = spawn_fake_cdn(payload.clone()).await;
+        let ctx = test_ctx_with_permits(&base, &["good"], 1);
+
+        let len = payload.len() as u64;
+        let mut stalled = Box::pin(fetch_range_stream(ctx.clone(), 0, len - 1));
+        let mut received = 0usize;
+        while received < FIRST_SUB_REQUEST_SIZE as usize {
+            received += stalled.next().await.unwrap().unwrap().len();
+        }
+
+        let other = tokio::time::timeout(Duration::from_secs(10), collect(ctx, 0, len - 1))
+            .await
+            .expect("另一个播放被暂停的播放卡死");
+        assert_eq!(other, *payload);
+        drop(stalled);
     }
 }

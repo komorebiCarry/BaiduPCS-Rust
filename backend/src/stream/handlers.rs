@@ -239,6 +239,11 @@ fn response_head(ticket: &StreamTicket, range_header: Option<&str>) -> Option<Re
             ))
             .unwrap_or_else(|_| HeaderValue::from_static("inline")),
         );
+    // 播放链接与前端同源：直接打开 .html / .svg 等文件时，脚本会拿到前端 localStorage 里的令牌。
+    // sandbox 让文档落到唯一源且不执行脚本；PDF 例外——浏览器内置阅读器在 sandbox 下拒绝渲染
+    if ticket.mime != "application/pdf" {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
     if status == StatusCode::PARTIAL_CONTENT {
         builder = builder.header(
             header::CONTENT_RANGE,
@@ -260,6 +265,10 @@ mod tests {
     use super::*;
 
     fn ticket(size: u64) -> StreamTicket {
+        ticket_with_mime(size, "video/mp4")
+    }
+
+    fn ticket_with_mime(size: u64, mime: &str) -> StreamTicket {
         StreamTicket {
             uid: Uid::new(1),
             source: RemoteSource {
@@ -267,7 +276,7 @@ mod tests {
                 path: "/视频/a b.mp4".into(),
                 size,
             },
-            mime: "video/mp4".into(),
+            mime: mime.into(),
             display_name: "a b.mp4".into(),
             purpose: TicketPurpose::InBrowser,
             expires_at: std::time::Instant::now(),
@@ -317,5 +326,26 @@ mod tests {
         let head = response_head(&ticket(0), None).unwrap();
         assert_eq!((head.status, head.content_length), (StatusCode::OK, 0));
         assert!(response_head(&ticket(0), Some("bytes=0-")).is_none());
+    }
+
+    #[test]
+    fn test_sandbox_csp_except_pdf() {
+        for (mime, sandboxed) in [
+            ("text/html", true),
+            ("image/svg+xml", true),
+            ("video/mp4", true),
+            ("application/pdf", false),
+        ] {
+            let resp = response_head(&ticket_with_mime(10, mime), None)
+                .unwrap()
+                .builder
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                header_of(&resp, header::CONTENT_SECURITY_POLICY),
+                sandboxed.then_some("sandbox"),
+                "{mime}"
+            );
+        }
     }
 }
