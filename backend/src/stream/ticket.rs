@@ -40,7 +40,18 @@ pub struct RemoteSource {
     pub uid: Uid,
     pub fs_id: u64,
     pub path: String,
+    /// 对外提供的大小：加密文件为明文大小
     pub size: u64,
+    /// 加密文件才有：播放时解密输出
+    pub encryption: Option<RemoteEncryption>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteEncryption {
+    /// 网盘上密文文件的大小
+    pub cipher_size: u64,
+    /// snapshot 记录的密钥版本；没有 snapshot 时为 None（按 当前 → 历史 密钥盲试）
+    pub key_version: Option<u32>,
 }
 
 /// 票据指向的下载目录内的本地文件（签发时已规范化并校验在下载目录内）
@@ -134,6 +145,7 @@ mod tests {
             fs_id: 1,
             path: "/a.mp4".into(),
             size: 10,
+            encryption: None,
         })
     }
 

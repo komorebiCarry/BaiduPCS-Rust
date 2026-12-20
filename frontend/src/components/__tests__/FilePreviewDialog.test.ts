@@ -3,9 +3,10 @@ import ElementPlus from 'element-plus'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import FilePreviewDialog from '../FilePreviewDialog.vue'
 
+const responsive = vi.hoisted(() => ({ isMobile: false }))
 vi.mock('@/utils/responsive', async () => {
   const { ref } = await import('vue')
-  return { useIsMobile: () => ref(false) }
+  return { useIsMobile: () => ref(responsive.isMobile) }
 })
 
 vi.mock('@/api/stream', () => ({
@@ -40,6 +41,7 @@ function mountDialog(target: PreviewTarget) {
 
 describe('FilePreviewDialog', () => {
   afterEach(() => {
+    responsive.isMobile = false
     vi.mocked(createPreviewTicket).mockReset()
     document.body.innerHTML = ''
   })
@@ -47,6 +49,7 @@ describe('FilePreviewDialog', () => {
   it('按 uid 签发浏览器票据，视频用 <video> 播放并提供外部播放器', async () => {
     vi.mocked(createPreviewTicket).mockResolvedValue({
       ticket: 't', url: '/api/v1/stream/play/t/a.mp4', expires_in_secs: 1800, size: 100, mime: 'video/mp4',
+      display_name: 'a.mp4', encrypted: false,
     })
     const wrapper = mountDialog(makeFile())
     await flushPromises()
@@ -62,6 +65,7 @@ describe('FilePreviewDialog', () => {
   it('点关闭立刻停止播放并断开流，不等关闭动画结束', async () => {
     vi.mocked(createPreviewTicket).mockResolvedValue({
       ticket: 't', url: '/api/v1/stream/play/t/a.mp4', expires_in_secs: 1800, size: 100, mime: 'video/mp4',
+      display_name: 'a.mp4', encrypted: false,
     })
     const wrapper = mountDialog(makeFile())
     await flushPromises()
@@ -111,6 +115,7 @@ describe('FilePreviewDialog', () => {
   it('本地文件按路径签发票据，图片用 <img> 显示', async () => {
     vi.mocked(createPreviewTicket).mockResolvedValue({
       ticket: 't', url: '/api/v1/stream/play/t/b.png', expires_in_secs: 1800, size: 5, mime: 'image/png',
+      display_name: 'b.png', encrypted: false,
     })
     const target: PreviewTarget = { source: 'local', path: 'D:\\dl\\b.png', name: 'b.png', size: 5 }
     const wrapper = mountDialog(target)
@@ -118,6 +123,86 @@ describe('FilePreviewDialog', () => {
 
     expect(createPreviewTicket).toHaveBeenCalledWith(target, 'in_browser')
     expect(document.body.querySelector('img')?.getAttribute('src')).toBe('/api/v1/stream/play/t/b.png')
+
+    wrapper.unmount()
+  })
+
+  it('类型未知的加密文件先签发票据识别类型，再按服务端返回的显示名渲染', async () => {
+    let resolveTicket: (v: unknown) => void = () => {}
+    vi.mocked(createPreviewTicket).mockReturnValue(new Promise((r) => { resolveTicket = r }) as never)
+    const target = makeFile({ path: '/b/x.dat', name: 'x.dat', size: 1100, encrypted: true, typeUnknown: true })
+    const wrapper = mountDialog(target)
+    await flushPromises()
+
+    expect(createPreviewTicket).toHaveBeenCalledWith(target, 'in_browser')
+    expect(document.body.textContent).toContain('正在识别文件类型')
+
+    resolveTicket({
+      ticket: 't', url: '/api/v1/stream/play/t/x.mp4', expires_in_secs: 1800, size: 1000,
+      mime: 'video/mp4', display_name: 'x.mp4', encrypted: true,
+    })
+    await flushPromises()
+    expect(document.body.querySelector('video')?.getAttribute('src')).toBe('/api/v1/stream/play/t/x.mp4')
+    expect(document.body.textContent).toContain('加密文件需要整块下载并解密')
+    expect(document.body.querySelector('external-player-menu-stub')).toBeTruthy()
+
+    wrapper.unmount()
+  })
+
+  it('识别不出类型的加密文件提示暂不支持预览', async () => {
+    vi.mocked(createPreviewTicket).mockResolvedValue({
+      ticket: 't', url: '/api/v1/stream/play/t/x.dat', expires_in_secs: 1800, size: 10,
+      mime: 'application/octet-stream', display_name: 'x.dat', encrypted: true,
+    })
+    const wrapper = mountDialog(makeFile({ path: '/b/x.dat', name: 'x.dat', size: 42, encrypted: true, typeUnknown: true }))
+    await flushPromises()
+
+    expect(document.body.textContent).toContain('暂不支持预览此类型的文件')
+    expect(document.body.querySelector('video')).toBeNull()
+
+    wrapper.unmount()
+  })
+
+  it('图片点击打开查看器，并提供新窗口打开', async () => {
+    vi.mocked(createPreviewTicket).mockResolvedValue({
+      ticket: 't', url: '/api/v1/stream/play/t/a.png', expires_in_secs: 1800, size: 5, mime: 'image/png',
+      display_name: 'a.png', encrypted: false,
+    })
+    const wrapper = mountDialog(makeFile({ path: '/a.png', name: 'a.png', size: 5 }))
+    await flushPromises()
+
+    document.body.querySelector<HTMLImageElement>('img.preview-image')!.click()
+    await flushPromises()
+    expect(document.body.querySelector('.el-image-viewer__wrapper')).toBeTruthy()
+    const link = document.body.querySelector<HTMLAnchorElement>('a[target="_blank"]')
+    expect(link?.getAttribute('href')).toBe('/api/v1/stream/play/t/a.png')
+
+    wrapper.unmount()
+  })
+
+  it('移动端 PDF 不内嵌 iframe，改为新窗口打开', async () => {
+    responsive.isMobile = true
+    vi.mocked(createPreviewTicket).mockResolvedValue({
+      ticket: 't', url: '/api/v1/stream/play/t/a.pdf', expires_in_secs: 1800, size: 5, mime: 'application/pdf',
+      display_name: 'a.pdf', encrypted: false,
+    })
+    const wrapper = mountDialog(makeFile({ path: '/a.pdf', name: 'a.pdf', size: 5 }))
+    await flushPromises()
+
+    expect(document.body.querySelector('iframe')).toBeNull()
+    expect(document.body.textContent).toContain('请在新窗口中打开')
+    expect(document.body.querySelector('a[target="_blank"]')?.getAttribute('href')).toBe('/api/v1/stream/play/t/a.pdf')
+
+    wrapper.unmount()
+  })
+
+  it('长文件名标题单行显示，悬停可看全名', async () => {
+    const name = '一个非常非常长的文件名'.repeat(5) + '.rmvb'
+    const wrapper = mountDialog(makeFile({ path: `/${name}`, name }))
+    await flushPromises()
+
+    const title = document.body.querySelector('.preview-title')
+    expect(title?.getAttribute('title')).toBe(name)
 
     wrapper.unmount()
   })

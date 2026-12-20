@@ -292,6 +292,11 @@ function refreshFileList() {
 }
 
 function handleRowClick(row: FileEntry) {
+  // 移动端已有勾选（底部批量栏出现）：点文件卡片切换勾选，不弹预览打断批量操作；文件夹照常进入
+  if (isMobile.value && row.entryType === 'file' && selectedFiles.value.length > 0) {
+    toggleMobileSelect(row)
+    return
+  }
   if (row.entryType === 'directory') {
     navigateToDir(row.path)
   } else if (isMobile.value && canPreview(row)) {

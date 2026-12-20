@@ -99,6 +99,12 @@ pub struct StreamConfig {
     /// 同一账号每分钟最多取链次数，超过返回 429，避免频繁 seek 触发风控
     #[serde(default = "default_stream_locate_rate_per_minute")]
     pub locate_rate_per_minute: usize,
+    /// 同时播放的加密文件请求上限（每个约占 2 × 16MB 内存），超过返回 503
+    #[serde(default = "default_stream_max_sessions")]
+    pub max_sessions: usize,
+    /// 解密块 LRU 缓存总量（MB），0 表示不缓存
+    #[serde(default = "default_stream_decrypted_cache_mb")]
+    pub decrypted_cache_mb: usize,
 }
 
 fn default_stream_max_upstream_connections() -> usize {
@@ -113,12 +119,22 @@ fn default_stream_locate_rate_per_minute() -> usize {
     20
 }
 
+fn default_stream_max_sessions() -> usize {
+    4
+}
+
+fn default_stream_decrypted_cache_mb() -> usize {
+    128
+}
+
 impl Default for StreamConfig {
     fn default() -> Self {
         Self {
             max_upstream_connections: default_stream_max_upstream_connections(),
             prefetch_depth: default_stream_prefetch_depth(),
             locate_rate_per_minute: default_stream_locate_rate_per_minute(),
+            max_sessions: default_stream_max_sessions(),
+            decrypted_cache_mb: default_stream_decrypted_cache_mb(),
         }
     }
 }

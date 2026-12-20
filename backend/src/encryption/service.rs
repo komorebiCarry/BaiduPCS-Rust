@@ -166,6 +166,77 @@ fn verify_encrypted_input_size(processed_bytes: u64, file_size: u64) -> Result<(
     Ok(())
 }
 
+/// 文件头长度：magic 6 + algorithm 1 + master_nonce 12 + original_size 8 + total_chunks 4
+pub(crate) const HEADER_LEN: u64 = 31;
+/// 块头长度：chunk_nonce 12 + ct_len 4
+pub(crate) const CHUNK_HEADER_LEN: u64 = 16;
+/// AEAD tag 长度
+pub(crate) const TAG_LEN: u64 = 16;
+
+/// 分块加密文件的文件头
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EncryptedHeader {
+    /// 文件头里写的算法字节，历史文件不可信（实际一律是 AES-256-GCM 写入，见 write_encrypted_chunks）
+    pub algorithm_byte: u8,
+    pub master_nonce: [u8; 12],
+    pub original_size: u64,
+    pub total_chunks: u32,
+}
+
+/// 解析文件头（至少 [`HEADER_LEN`] 字节）；魔数不符时报错
+pub(crate) fn parse_header(buf: &[u8]) -> Result<EncryptedHeader> {
+    if buf.len() < HEADER_LEN as usize {
+        return Err(anyhow!(
+            "Encrypted header truncated: {} bytes, need {}",
+            buf.len(),
+            HEADER_LEN
+        ));
+    }
+    if &buf[..6] != MAGIC_V1 {
+        return Err(anyhow!("Invalid encrypted file format"));
+    }
+    let mut master_nonce = [0u8; 12];
+    master_nonce.copy_from_slice(&buf[7..19]);
+    Ok(EncryptedHeader {
+        algorithm_byte: buf[6],
+        master_nonce,
+        original_size: u64::from_le_bytes(buf[19..27].try_into().expect("8 bytes")),
+        total_chunks: u32::from_le_bytes(buf[27..31].try_into().expect("4 bytes")),
+    })
+}
+
+/// 派生块 Nonce：主 Nonce 最后 4 字节与块序号（LE）异或
+pub(crate) fn derive_chunk_nonce(master_nonce: &[u8; 12], chunk_index: u32) -> [u8; 12] {
+    let mut chunk_nonce = *master_nonce;
+    let index_bytes = chunk_index.to_le_bytes();
+    for i in 0..4 {
+        chunk_nonce[8 + i] ^= index_bytes[i];
+    }
+    chunk_nonce
+}
+
+/// 用指定算法和密钥解密单个块的密文（含 tag）；tag 校验失败返回 Err
+pub(crate) fn decrypt_chunk(
+    algorithm: EncryptionAlgorithm,
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    match algorithm {
+        EncryptionAlgorithm::Aes256Gcm => Aes256Gcm::new_from_slice(key)
+            .map_err(|e| anyhow!("Failed to create cipher: {}", e))?
+            .decrypt(Nonce::from_slice(nonce), ciphertext)
+            .map_err(|e| anyhow!("Chunk decryption failed: {}", e)),
+        EncryptionAlgorithm::ChaCha20Poly1305 => {
+            use chacha20poly1305::{ChaCha20Poly1305, KeyInit as ChaChaKeyInit};
+            ChaCha20Poly1305::new_from_slice(key)
+                .map_err(|e| anyhow!("Failed to create cipher: {}", e))?
+                .decrypt(chacha20poly1305::Nonce::from_slice(nonce), ciphertext)
+                .map_err(|e| anyhow!("Chunk decryption failed: {}", e))
+        }
+    }
+}
+
 /// 加密服务
 #[derive(Clone, Debug)]
 pub struct EncryptionService {
@@ -584,13 +655,7 @@ impl EncryptionService {
 
     /// 派生块 Nonce
     fn derive_chunk_nonce(master_nonce: &[u8; 12], chunk_index: u32) -> [u8; 12] {
-        let mut chunk_nonce = *master_nonce;
-        let index_bytes = chunk_index.to_le_bytes();
-        // XOR 最后 4 字节
-        for i in 0..4 {
-            chunk_nonce[8 + i] ^= index_bytes[i];
-        }
-        chunk_nonce
+        derive_chunk_nonce(master_nonce, chunk_index)
     }
 
     /// 检查文件是否为加密文件
@@ -786,13 +851,7 @@ impl StreamingEncryptionService {
 
     /// 派生块 Nonce（确保每块 Nonce 唯一）
     fn derive_chunk_nonce(master_nonce: &[u8; 12], chunk_index: u32) -> [u8; 12] {
-        let mut chunk_nonce = *master_nonce;
-        let index_bytes = chunk_index.to_le_bytes();
-        // XOR 最后 4 字节
-        for i in 0..4 {
-            chunk_nonce[8 + i] ^= index_bytes[i];
-        }
-        chunk_nonce
+        derive_chunk_nonce(master_nonce, chunk_index)
     }
 
     /// 流式加密大文件（异步）

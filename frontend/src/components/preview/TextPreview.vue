@@ -66,6 +66,7 @@ onBeforeUnmount(() => controller.abort())
 .text-preview__content {
   margin: 0;
   max-height: 65vh;
+  max-height: 65dvh;
   overflow: auto;
   padding: 12px;
   font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;

@@ -2,8 +2,8 @@
 //!
 //! 首个子请求（512KB）边收边转发以降低首字节延迟；之后的子请求（会员 4–5MB、普通号 1MB）
 //! 整块读进内存再产出。
-//! 不 spawn 脱离的任务：浏览器 seek / 关闭时 axum drop 响应体，在途的 reqwest future
-//! 随之 drop，上游连接自然关闭。
+//! 预读子请求在 `AbortOnDropHandle` 任务里跑：浏览器 seek / 关闭时 axum drop 响应体，
+//! 首块的 reqwest future 和全部预读任务随之取消，上游连接自然关闭。
 
 use std::future::Future;
 use std::sync::Arc;
@@ -430,42 +430,17 @@ async fn request_range(
     Ok((Bytes::from(buf), began.elapsed()))
 }
 
+/// 测试共用：本地模拟 CDN 与指向它的上游上下文
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
 
-    #[test]
-    fn test_split_range_first_smaller() {
-        assert_eq!(split_range(0, 9, 3, 4), vec![(0, 2), (3, 6), (7, 9)]);
-        assert_eq!(split_range(5, 5, 3, 4), vec![(5, 5)]);
-        // 首块上限大于 sub 时以 sub 为准
-        assert_eq!(split_range(0, 7, 10, 4), vec![(0, 3), (4, 7)]);
-    }
-
-    #[test]
-    fn test_split_range_covers_exactly() {
-        let ranges = split_range(100, 100 + 13 * 1024 * 1024, 512 * 1024, 4 * 1024 * 1024);
-        assert_eq!(ranges.first().unwrap().0, 100);
-        assert_eq!(ranges.last().unwrap().1, 100 + 13 * 1024 * 1024);
-        for w in ranges.windows(2) {
-            assert_eq!(w[0].1 + 1, w[1].0);
-        }
-        assert!(ranges.iter().all(|(s, e)| e - s < 4 * 1024 * 1024));
-    }
-
-    #[test]
-    fn test_sub_request_size_respects_hard_limit() {
-        assert_eq!(sub_request_size(VipType::Normal), 1024 * 1024);
-        assert_eq!(sub_request_size(VipType::Vip), 4 * 1024 * 1024);
-        assert_eq!(sub_request_size(VipType::Svip), MAX_RANGE_REQUEST_SIZE);
-    }
-
     /// 按到达顺序记录的 Range 起点
-    type RangeStarts = Arc<std::sync::Mutex<Vec<u64>>>;
+    pub(crate) type RangeStarts = Arc<std::sync::Mutex<Vec<u64>>>;
 
     /// 本地模拟 CDN：`/good` 正常响应 Range；`/flaky` 第一次请求只发一部分就断开，之后正常
     /// 返回 (地址, flaky 命中次数, Range 起点记录)
-    async fn spawn_fake_cdn(
+    pub(crate) async fn spawn_fake_cdn(
         payload: Arc<Vec<u8>>,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>, RangeStarts) {
         use axum::extract::{Path, State};
@@ -524,11 +499,15 @@ mod tests {
         (format!("http://{}", addr), flaky_hits, range_starts)
     }
 
-    fn test_ctx(base: &str, names: &[&str]) -> Arc<FetchCtx> {
+    pub(crate) fn test_ctx(base: &str, names: &[&str]) -> Arc<FetchCtx> {
         test_ctx_with_permits(base, names, 8)
     }
 
-    fn test_ctx_with_permits(base: &str, names: &[&str], permits: usize) -> Arc<FetchCtx> {
+    pub(crate) fn test_ctx_with_permits(
+        base: &str,
+        names: &[&str],
+        permits: usize,
+    ) -> Arc<FetchCtx> {
         let uid = Uid::new(1);
         let links = Arc::new(LinkCache::new(10));
         links.seed_for_test(
@@ -552,7 +531,7 @@ mod tests {
         })
     }
 
-    async fn collect(ctx: Arc<FetchCtx>, start: u64, end: u64) -> Vec<u8> {
+    pub(crate) async fn collect(ctx: Arc<FetchCtx>, start: u64, end: u64) -> Vec<u8> {
         let mut out = Vec::new();
         let mut stream = Box::pin(fetch_range_stream(ctx, start, end));
         while let Some(chunk) = stream.next().await {
@@ -561,12 +540,44 @@ mod tests {
         out
     }
 
-    fn payload() -> Arc<Vec<u8>> {
+    pub(crate) fn payload() -> Arc<Vec<u8>> {
         Arc::new(
             (0..3 * 1024 * 1024 + 123)
                 .map(|i| (i % 251) as u8)
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+
+    #[test]
+    fn test_split_range_first_smaller() {
+        assert_eq!(split_range(0, 9, 3, 4), vec![(0, 2), (3, 6), (7, 9)]);
+        assert_eq!(split_range(5, 5, 3, 4), vec![(5, 5)]);
+        // 首块上限大于 sub 时以 sub 为准
+        assert_eq!(split_range(0, 7, 10, 4), vec![(0, 3), (4, 7)]);
+    }
+
+    #[test]
+    fn test_split_range_covers_exactly() {
+        let ranges = split_range(100, 100 + 13 * 1024 * 1024, 512 * 1024, 4 * 1024 * 1024);
+        assert_eq!(ranges.first().unwrap().0, 100);
+        assert_eq!(ranges.last().unwrap().1, 100 + 13 * 1024 * 1024);
+        for w in ranges.windows(2) {
+            assert_eq!(w[0].1 + 1, w[1].0);
+        }
+        assert!(ranges.iter().all(|(s, e)| e - s < 4 * 1024 * 1024));
+    }
+
+    #[test]
+    fn test_sub_request_size_respects_hard_limit() {
+        assert_eq!(sub_request_size(VipType::Normal), 1024 * 1024);
+        assert_eq!(sub_request_size(VipType::Vip), 4 * 1024 * 1024);
+        assert_eq!(sub_request_size(VipType::Svip), MAX_RANGE_REQUEST_SIZE);
     }
 
     #[tokio::test]

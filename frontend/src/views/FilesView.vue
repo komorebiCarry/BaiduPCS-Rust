@@ -917,6 +917,11 @@ function refreshFileList() {
 
 // 行点击事件
 function handleRowClick(row: FileItem) {
+  // 移动端已有勾选（底部批量栏出现）：点文件卡片切换勾选，不弹预览打断批量操作；文件夹照常进入
+  if (isMobile.value && row.isdir === 0 && selectedFiles.value.length > 0) {
+    toggleMobileSelect(row)
+    return
+  }
   if (row.isdir === 1) {
     // 进入目录
     navigateToDir(row.path)
@@ -941,23 +946,27 @@ const previewVisible = ref(false)
 /** uid 是打开预览时的快照：弹窗开着时切换账号，不能拿新账号去签发旧文件的票据 */
 const previewTarget = ref<PreviewTarget | null>(null)
 
-/** 按显示名（加密文件用原始名）判断类型是否可预览；加密文件在 openPreview 里提示暂不支持 */
+/** 加密且没有加密映射：拿不到原始文件名，类型要等服务端解密首块后识别 */
+function isTypeUnknown(file: FileItem): boolean {
+  return file.is_encrypted && !file.original_name
+}
+
+/** 按显示名（加密文件用原始名）判断类型是否可预览；类型未知的加密文件也给预览入口，由服务端识别 */
 function canPreview(file: FileItem): boolean {
-  return file.isdir === 0 && getPreviewInfo(getDisplayName(file)).kind !== 'unsupported'
+  if (file.isdir !== 0) return false
+  return isTypeUnknown(file) || getPreviewInfo(getDisplayName(file)).kind !== 'unsupported'
 }
 
 function openPreview(file: FileItem) {
-  if (file.is_encrypted) {
-    ElMessage.warning('加密文件暂不支持在线预览')
-    return
-  }
   previewTarget.value = {
     source: 'remote',
     uid: authStore.activeUid,
     fs_id: file.fs_id,
     path: file.path,
     name: getDisplayName(file),
-    size: file.size,
+    size: file.is_encrypted ? (file.original_size ?? file.size) : file.size,
+    encrypted: file.is_encrypted,
+    typeUnknown: isTypeUnknown(file),
   }
   previewVisible.value = true
 }
@@ -2238,8 +2247,6 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       key: 'preview',
       label: media ? '播放' : '预览',
       icon: media ? VideoPlayIcon : ViewIcon,
-      disabled: single.is_encrypted,
-      disabledReason: '加密文件暂不支持在线预览',
     })
   }
   if (single && isSearchMode.value) {

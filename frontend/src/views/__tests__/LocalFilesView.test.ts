@@ -166,6 +166,25 @@ describe('LocalFilesView 移动端多选', () => {
     wrapper.unmount()
   })
 
+  it('已有勾选时点文件卡片切换勾选，不弹预览', async () => {
+    const wrapper = await mountView()
+    await clickCardCheckbox(wrapper, '文档.pdf')
+
+    await cardByName(wrapper, '电影.mkv').trigger('click')
+    await nextTick()
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.selectedFiles.map((f: { name: string }) => f.name)).toEqual(['文档.pdf', '电影.mkv'])
+
+    // 再点一次取消勾选
+    await cardByName(wrapper, '电影.mkv').trigger('click')
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.selectedFiles.map((f: { name: string }) => f.name)).toEqual(['文档.pdf'])
+
+    wrapper.unmount()
+  })
+
   it('全选当前已加载项，取消会清空并收起底栏', async () => {
     const wrapper = await mountView()
     await wrapper.findAll('.file-card-checkbox input')[0].setValue(true)

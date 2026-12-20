@@ -4,6 +4,8 @@
 //! 再用 `/api/v1/stream/play/:ticket/:filename` 作为媒体 URL；服务端按 Range 拆成
 //! ≤ 会员上限的子请求向百度 CDN 拉取并按顺序转发。
 
+pub mod chunk_cache;
+pub mod encrypted;
 pub mod fetcher;
 pub mod handlers;
 pub mod link_cache;
@@ -19,6 +21,7 @@ use tokio::sync::Semaphore;
 use crate::auth::Uid;
 use crate::common::ProxyConfig;
 use crate::config::StreamConfig;
+use crate::encryption::EncryptionConfigStore;
 use crate::server::AppState;
 
 pub struct StreamService {
@@ -30,6 +33,15 @@ pub struct StreamService {
     pub next_link_offset: std::sync::atomic::AtomicUsize,
     /// 按代理配置缓存的上游 HTTP 客户端：同一客户端才能复用连接池
     http: std::sync::Mutex<Option<(Option<ProxyConfig>, Client)>>,
+    /// 解密块缓存
+    pub chunk_cache: Arc<chunk_cache::ChunkCache>,
+    /// 同时进行的加密播放请求上限
+    pub encrypted_sessions: Arc<Semaphore>,
+    /// 加密文件的块布局与密钥，按 (uid, fs_id) single-flight 初始化
+    encrypted_metas: dashmap::DashMap<
+        link_cache::LinkKey,
+        Arc<tokio::sync::OnceCell<Arc<encrypted::EncryptedMeta>>>,
+    >,
 }
 
 impl StreamService {
@@ -44,7 +56,36 @@ impl StreamService {
             prefetch_depth: config.prefetch_depth.max(1),
             next_link_offset: std::sync::atomic::AtomicUsize::new(0),
             http: std::sync::Mutex::new(None),
+            chunk_cache: Arc::new(chunk_cache::ChunkCache::new(
+                config.decrypted_cache_mb.saturating_mul(1024 * 1024),
+            )),
+            encrypted_sessions: Arc::new(Semaphore::new(config.max_sessions.max(1))),
+            encrypted_metas: dashmap::DashMap::new(),
         }
+    }
+
+    /// 取加密文件的块布局（首次探测 47 字节文件头，之后命中缓存；并发请求只探测一次）
+    pub async fn encrypted_meta(
+        &self,
+        fetch: &Arc<fetcher::FetchCtx>,
+        cipher_size: u64,
+        key_version: Option<u32>,
+        key_store: Option<Arc<EncryptionConfigStore>>,
+    ) -> Result<Arc<encrypted::EncryptedMeta>> {
+        let cell = self.encrypted_metas.entry(fetch.key()).or_default().clone();
+        cell.get_or_try_init(|| async {
+            let candidates = encrypted::key_candidates(key_store.as_deref(), key_version);
+            encrypted::open_meta(fetch.clone(), cipher_size, candidates)
+                .await
+                .map(Arc::new)
+        })
+        .await
+        .cloned()
+    }
+
+    /// 丢弃缓存的块布局与候选密钥（找不到密钥时调用：用户导入密钥后重试即可生效）
+    pub fn forget_encrypted_meta(&self, key: link_cache::LinkKey) {
+        self.encrypted_metas.remove(&key);
     }
 
     /// 与下载引擎相同 UA / 代理的上游客户端；代理配置变化时重建
@@ -71,6 +112,8 @@ impl StreamService {
     pub fn forget_uid(&self, uid: Uid) {
         self.tickets.revoke_uid(uid);
         self.links.invalidate_uid(uid);
+        self.encrypted_metas.retain(|(u, _), _| *u != uid);
+        self.chunk_cache.forget_uid(uid);
     }
 }
 
@@ -101,5 +144,42 @@ mod tests {
         );
         let uri: axum::http::Uri = "/api/v1/files?dir=/x".parse().unwrap();
         assert_eq!(redact_uri_for_log(&uri), "/api/v1/files?dir=/x");
+    }
+
+    /// 同一文件的并发播放只探测一次文件头；丢弃后重新探测
+    #[tokio::test]
+    async fn test_encrypted_meta_single_flight_and_forget() {
+        use crate::autobackup::config::EncryptionAlgorithm;
+        use crate::stream::encrypted::tests::{encrypt, plain, KEY};
+        use crate::stream::fetcher::test_support::{spawn_fake_cdn, test_ctx};
+
+        let cipher = encrypt(&plain(2500), 1000, &KEY, EncryptionAlgorithm::Aes256Gcm, 0);
+        let (base, _, range_starts) = spawn_fake_cdn(Arc::new(cipher.clone())).await;
+        let fetch = test_ctx(&base, &["good"]);
+        let service = Arc::new(StreamService::new(&StreamConfig::default()));
+
+        let calls: Vec<_> = (0..3)
+            .map(|_| {
+                let (service, fetch) = (service.clone(), fetch.clone());
+                let size = cipher.len() as u64;
+                tokio::spawn(async move {
+                    service
+                        .encrypted_meta(&fetch, size, None, None)
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.await.unwrap().layout.total_chunks, 3);
+        }
+        assert_eq!(range_starts.lock().unwrap().len(), 1);
+
+        service.forget_encrypted_meta(fetch.key());
+        service
+            .encrypted_meta(&fetch, cipher.len() as u64, None, None)
+            .await
+            .unwrap();
+        assert_eq!(range_starts.lock().unwrap().len(), 2);
     }
 }

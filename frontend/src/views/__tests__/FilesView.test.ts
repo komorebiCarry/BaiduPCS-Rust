@@ -374,7 +374,7 @@ describe('FilesView 右键菜单', () => {
     await nextTick()
 
     const disabled = menuItems().filter((el) => el.classList.contains('is-disabled')).map((el) => el.textContent?.trim())
-    expect(disabled).toEqual(['预览', '复制到...', '移动到...', '重命名'])
+    expect(disabled).toEqual(['复制到...', '移动到...', '重命名'])
 
     wrapper.unmount()
   })
@@ -413,14 +413,12 @@ describe('FilesView 右键菜单', () => {
     wrapper.unmount()
   })
 
-  it('桌面端双击文件行打开预览；文件夹与加密文件不打开', async () => {
+  it('桌面端双击文件行打开预览；文件夹不打开', async () => {
     const wrapper = mountFilesView()
     await nextTick()
 
     // @ts-expect-error setup 内部方法
     wrapper.vm.handleRowDblClick(makeFile({ fs_id: 2, path: '/d', server_filename: 'd', isdir: 1 }))
-    // @ts-expect-error setup 内部方法
-    wrapper.vm.handleRowDblClick(makeFile({ is_encrypted: true, original_name: 'secret.txt' }))
     // @ts-expect-error setup 内部状态
     expect(wrapper.vm.previewVisible).toBe(false)
 
@@ -430,6 +428,38 @@ describe('FilesView 右键菜单', () => {
     expect(wrapper.vm.previewVisible).toBe(true)
     // @ts-expect-error setup 内部状态
     expect(wrapper.vm.previewTarget.path).toBe('/docs/a.txt')
+
+    wrapper.unmount()
+  })
+
+  it('加密文件用原始名和明文大小预览；没有加密映射的也给预览入口，类型交给服务端识别', async () => {
+    const wrapper = mountFilesView()
+    await nextTick()
+
+    const known = makeFile({
+      fs_id: 3, path: '/b/1.dat', server_filename: '1.dat', size: 1100,
+      is_encrypted: true, original_name: 'movie.mp4', original_size: 1000,
+    })
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowContextMenu(known, null, contextEvent())
+    await nextTick()
+    expect(menuLabels()[0]).toBe('播放')
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.openPreview(known)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewTarget).toMatchObject({
+      name: 'movie.mp4', size: 1000, encrypted: true, typeUnknown: false,
+    })
+
+    const unknown = makeFile({ fs_id: 4, path: '/b/2.dat', server_filename: '2.dat', size: 50, is_encrypted: true })
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowContextMenu(unknown, null, contextEvent())
+    await nextTick()
+    expect(menuLabels()[0]).toBe('预览')
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.openPreview(unknown)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewTarget).toMatchObject({ name: '2.dat', size: 50, encrypted: true, typeUnknown: true })
 
     wrapper.unmount()
   })
@@ -541,7 +571,7 @@ describe('FilesView 右键菜单', () => {
       await nextTick()
 
       const disabled = menuItems().filter((el) => el.classList.contains('is-disabled')).map((el) => el.textContent?.trim())
-      expect(disabled).toEqual(['预览', '用其他账号下载...', '复制到...', '移动到...', '复制/移动到其他账号...', '重命名'])
+      expect(disabled).toEqual(['用其他账号下载...', '复制到...', '移动到...', '复制/移动到其他账号...', '重命名'])
 
       wrapper.unmount()
     })
