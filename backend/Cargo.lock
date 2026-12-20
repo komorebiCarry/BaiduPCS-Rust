@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "baidu-netdisk-rust"
-version = "2.1.6"
+version = "2.5.0"
 dependencies = [
  "aes",
  "aes-gcm",
