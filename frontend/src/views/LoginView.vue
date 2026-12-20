@@ -456,6 +456,12 @@ onMounted(async () => {
     return
   }
 
+  // 直达 / 刷新添加账号页时账号列表还没加载（/login 不在 MainLayout 下），
+  // 横幅会显示"已有 0 个账号"；与生成二维码并行拉取，失败不影响扫码
+  if (isAddAccountMode.value && !authStore.accountsLoaded) {
+    authStore.fetchAccountList().catch(() => {}) // store 内已记录错误
+  }
+
   // 生成二维码
   await generateQRCode()
 })

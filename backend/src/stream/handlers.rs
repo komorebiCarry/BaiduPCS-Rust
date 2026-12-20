@@ -62,6 +62,9 @@ pub struct IssueTicketResponse {
     /// 显示名：加密文件为原始文件名（没有 snapshot 时是按内容嗅探补上扩展名的加密文件名）
     pub display_name: String,
     pub encrypted: bool,
+    /// 签发时是否允许边下边解（加密音视频且开启了 `stream.progressive_decrypt`），
+    /// 前端据此选择提示文案；播放请求开始时还会再读一次开关
+    pub progressive: bool,
 }
 
 /// 签发播放票据：按 uid 严格取客户端，校验 fs_id 与 path 对应
@@ -127,6 +130,8 @@ pub async fn issue_ticket(
 
     let mut resp = ticket_response(ticket, &display_name, req.purpose, size, mime);
     resp.encrypted = encrypted;
+    resp.progressive =
+        encrypted && state.stream.progressive_decrypt() && is_audio_video(&resp.mime);
     Ok(Json(ApiResponse::success(resp)))
 }
 
@@ -382,6 +387,7 @@ fn ticket_response(
         mime,
         display_name: display_name.to_string(),
         encrypted: false,
+        progressive: false,
     }
 }
 
@@ -572,7 +578,7 @@ async fn play_remote(
         fetch,
         meta,
         cache: state.stream.chunk_cache.clone(),
-        progressive: state.stream.progressive_decrypt && is_audio_video(&ticket.mime),
+        progressive: state.stream.progressive_decrypt() && is_audio_video(&ticket.mime),
     });
     let first_idx = ctx.meta.layout.chunk_index(start);
     // 边下边解时不等首块，直接发响应头（之后的错误只能以断流体现）

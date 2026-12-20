@@ -38,7 +38,10 @@ pub struct StreamService {
     /// 同时进行的加密播放请求上限
     pub encrypted_sessions: Arc<Semaphore>,
     /// 加密音视频是否边下边解（`stream.progressive_decrypt`）
-    pub progressive_decrypt: bool,
+    ///
+    /// 每个播放请求开始时读一次，保存配置时同步更新，对下一次播放立即生效、无需重启
+    /// （其余字段绑定了信号量 / 缓存容量，仍需重启）
+    progressive_decrypt: std::sync::atomic::AtomicBool,
     /// 加密文件的块布局与密钥，按 (uid, fs_id) single-flight 初始化
     encrypted_metas: dashmap::DashMap<
         link_cache::LinkKey,
@@ -62,9 +65,21 @@ impl StreamService {
                 config.decrypted_cache_mb.saturating_mul(1024 * 1024),
             )),
             encrypted_sessions: Arc::new(Semaphore::new(config.max_sessions.max(1))),
-            progressive_decrypt: config.progressive_decrypt,
+            progressive_decrypt: std::sync::atomic::AtomicBool::new(config.progressive_decrypt),
             encrypted_metas: dashmap::DashMap::new(),
         }
+    }
+
+    /// 当前是否开启加密音视频边下边解
+    pub fn progressive_decrypt(&self) -> bool {
+        self.progressive_decrypt
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 保存配置时热更新边下边解开关
+    pub fn set_progressive_decrypt(&self, enabled: bool) {
+        self.progressive_decrypt
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 取加密文件的块布局（首次探测 47 字节文件头，之后命中缓存；并发请求只探测一次）

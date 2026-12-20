@@ -213,7 +213,7 @@
           :row-class-name="getRowClassName"
       >
         <el-table-column type="selection" width="55" />
-        <el-table-column label="文件名" min-width="400" prop="server_filename" sortable="custom">
+        <el-table-column label="文件名" min-width="240" prop="server_filename" sortable="custom">
           <template #default="{ row }">
             <div class="file-name" :title="(row.is_encrypted || row.is_encrypted_folder) ? `加密${row.isdir === 1 ? '文件夹' : '文件'}: ${row.server_filename}` : ''">
               <FileTypeIcon :name="getDisplayName(row)" :is-dir="row.isdir === 1" :size="20" class="file-icon" />
@@ -303,7 +303,7 @@
             <FileTypeIcon :name="getDisplayName(item)" :is-dir="item.isdir === 1" :size="36" class="file-card-icon" />
             <div class="file-card-info">
               <div class="file-card-name" :title="(item.is_encrypted || item.is_encrypted_folder) ? `加密${item.isdir === 1 ? '文件夹' : '文件'}: ${item.server_filename}` : ''">
-                {{ getDisplayName(item) }}
+                <span class="file-card-name__text">{{ getDisplayName(item) }}</span>
                 <el-tag v-if="item.is_encrypted || item.is_encrypted_folder" type="warning" size="small" class="encrypted-tag-mobile">
                   加密
                 </el-tag>
@@ -312,7 +312,7 @@
                 <span v-if="item.isdir === 0">{{ formatFileSize(item.size) }}</span>
                 <span v-else>文件夹</span>
                 <span class="meta-divider">·</span>
-                <span>{{ formatTime(item.server_mtime) }}</span>
+                <span class="meta-time">{{ formatTime(item.server_mtime) }}</span>
               </div>
             </div>
           </div>
@@ -2886,6 +2886,14 @@ export {Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Download, Share, Load
     align-items: center;
     gap: 4px;
 
+    // 容器是 flex，文字会成为匿名 flex 子项，容器上的 text-overflow 对它不生效；
+    // 省略号必须加在包住文字的子元素上
+    .file-card-name__text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
     .encrypted-tag-mobile {
       flex-shrink: 0;
     }
@@ -2904,6 +2912,18 @@ export {Refresh, HomeFilled, Upload, ArrowDown, FolderAdd, Download, Share, Load
 
     .meta-divider {
       color: #dcdfe6;
+    }
+
+    // 同 .file-card-name：flex 子项要自己收缩并显示省略号，大小 / "文件夹" 保持完整
+    > span {
+      flex-shrink: 0;
+    }
+
+    > .meta-time {
+      flex-shrink: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   }
 

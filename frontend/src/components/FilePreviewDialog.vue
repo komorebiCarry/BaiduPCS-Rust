@@ -29,7 +29,9 @@
             type="info"
             :closable="false"
             show-icon
-            title="加密文件需要整块下载并解密，首次加载和拖动进度会慢一些（每次约 16MB）"
+            :title="progressive
+                ? '加密文件边下边解播放，拖动到还没加载的位置时可能要稍等片刻'
+                : '加密文件需要整块下载并解密，首次加载和拖动进度会慢一些（每次约 16MB）'"
         />
         <div v-if="mediaError" class="preview-placeholder">
           {{ isMedia ? '浏览器无法播放此文件（编码可能不受支持），请使用下方的外部播放器' : '浏览器无法显示此文件' }}
@@ -131,8 +133,8 @@ const loading = ref(false)
 /** 类型未知的加密文件：服务端正在下载并解密首块 */
 const identifying = ref(false)
 const error = ref('')
-/** 票据返回的显示名与明文大小（加密文件可能与列表里的不同） */
-const resolved = ref<{ name: string; size: number } | null>(null)
+/** 票据返回的显示名与明文大小（加密文件可能与列表里的不同），以及服务端是否允许边下边解 */
+const resolved = ref<{ name: string; size: number; progressive: boolean } | null>(null)
 const src = ref('')
 const mediaError = ref(false)
 const imageViewerVisible = ref(false)
@@ -146,6 +148,7 @@ let version = 0
 const displayName = computed(() => resolved.value?.name ?? props.target?.name ?? '')
 const size = computed(() => resolved.value?.size ?? props.target?.size ?? 0)
 const encrypted = computed(() => props.target?.source === 'remote' && !!props.target.encrypted)
+const progressive = computed(() => !!resolved.value?.progressive)
 const info = computed(() => getPreviewInfo(displayName.value))
 const isMedia = computed(() => isMediaKind(info.value.kind))
 const showExternal = computed(() => !!props.target && size.value > 0 && isMedia.value && !identifying.value)
@@ -196,7 +199,7 @@ async function open() {
   try {
     const ticket = await createPreviewTicket(target, 'in_browser')
     if (current !== version) return
-    resolved.value = { name: ticket.display_name, size: ticket.size }
+    resolved.value = { name: ticket.display_name, size: ticket.size, progressive: !!ticket.progressive }
     if (ticket.size > 0 && getPreviewInfo(ticket.display_name).browserPlayable) src.value = ticket.url
   } catch (e) {
     if (current === version) error.value = e instanceof Error ? e.message : '加载失败'

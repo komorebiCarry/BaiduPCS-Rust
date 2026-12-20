@@ -87,7 +87,7 @@ pub struct AppConfig {
 // 在线播放配置
 // ============================================================================
 
-/// 在线播放 / 预览配置（重启后生效）
+/// 在线播放 / 预览配置（除 `progressive_decrypt` 保存后立即生效外，其余重启后生效）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamConfig {
     /// 所有播放会话合计的上游并发连接数

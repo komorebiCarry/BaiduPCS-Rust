@@ -25,6 +25,8 @@ export interface StreamTicket {
   /** 显示名：加密文件为原始文件名；没有加密映射时是按内容识别后补上扩展名的加密文件名 */
   display_name: string
   encrypted: boolean
+  /** 签发时是否允许边下边解（加密音视频且开启了 stream.progressive_decrypt）；旧后端不返回 */
+  progressive?: boolean
 }
 
 export interface CreateStreamTicketParams {

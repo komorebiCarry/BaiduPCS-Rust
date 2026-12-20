@@ -238,6 +238,19 @@ export interface AppConfig {
   ui?: UiConfig
   /** 消息通知；旧后端不返回该段 */
   notification?: NotificationConfig
+  /** 在线播放；旧后端不返回该段。设置页只编辑 progressive_decrypt，其余字段原样回传 */
+  stream?: StreamConfig
+}
+
+/// 在线播放 / 预览配置（除 progressive_decrypt 外均需重启生效）
+export interface StreamConfig {
+  max_upstream_connections: number
+  prefetch_depth: number
+  locate_rate_per_minute: number
+  max_sessions: number
+  decrypted_cache_mb: number
+  /** 加密音视频边下边解，保存后对下一次播放立即生效 */
+  progressive_decrypt: boolean
 }
 
 /// VIP 推荐配置

@@ -705,6 +705,17 @@
                   <div class="form-tip" style="margin-top: 12px">
                     加密密钥用于自动备份和上传时的客户端侧加密。配置密钥后，可在创建备份任务或上传文件时选择是否启用加密。
                   </div>
+
+                  <template v-if="formData.stream">
+                    <el-divider content-position="left">在线播放</el-divider>
+                    <el-form-item label="加密音视频边下边解">
+                      <el-switch v-model="formData.stream.progressive_decrypt" />
+                      <div class="form-tip">
+                        开启后，在线播放加密音视频不必等下完一整块（约 16MB）并校验通过才开始输出，起播从十几秒降到秒级；
+                        代价是校验前的明文已先发给浏览器，文件被篡改时最坏花屏一帧后断流。保存后对下一次播放立即生效，无需重启
+                      </div>
+                    </el-form-item>
+                  </template>
                 </el-card>
 
                 <!-- 自动备份设置 -->
