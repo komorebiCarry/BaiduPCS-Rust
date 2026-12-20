@@ -101,6 +101,21 @@
                     />
                     <div class="form-tip">服务器监听的端口号，修改后需要重启服务器</div>
                   </el-form-item>
+
+                  <el-form-item
+                      v-if="formData.persistence"
+                      label="重启后自动继续"
+                      prop="persistence.auto_resume_on_restart"
+                  >
+                    <el-switch
+                        v-model="formData.persistence.auto_resume_on_restart"
+                        :disabled="formData.persistence.auto_recover_tasks === false"
+                    />
+                    <div class="form-tip">
+                      开启后，服务重启前未完成的下载、上传、文件夹下载任务会自动继续，
+                      仍按并发数排队；手动暂停的任务保持暂停。自动备份与分享同步任务不受此开关影响
+                    </div>
+                  </el-form-item>
                 </el-card>
 
                 <!-- 界面偏好 -->

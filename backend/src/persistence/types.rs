@@ -293,6 +293,17 @@ pub struct TaskMetadata {
     /// **结构性不可恢复**信号，前端可据此显示固定文案而非透传错误。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+
+    /// 🔥 是否由用户手动暂停（重启自动继续据此区分「手动暂停」与「重启前未完成」）
+    ///
+    /// - `Some(true)`：用户手动暂停（单个暂停 / 全部暂停），重启后保持暂停
+    /// - `Some(false)`：新建、继续、或被系统暂停（抢占等），重启后可自动继续
+    /// - `None`：升级前的旧数据，没有记录过暂停来源，由 `resolve_paused_by_user` 推断
+    ///
+    /// 用 `Option` 而非 `#[serde(default)] bool`，是为了让旧数据（字段缺失）与
+    /// 新数据的 `false` 区分开，旧数据走保守推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_by_user: Option<bool>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -369,6 +380,7 @@ impl TaskMetadata {
             original_remote_path: None,
             owner_uid: None,
             failure_reason: None,
+            paused_by_user: Some(false),
         }
     }
 
@@ -443,6 +455,7 @@ impl TaskMetadata {
             original_remote_path: None,
             owner_uid: None,
             failure_reason: None,
+            paused_by_user: Some(false),
         }
     }
 
@@ -513,6 +526,7 @@ impl TaskMetadata {
             original_remote_path: None,
             owner_uid: None,
             failure_reason: None,
+            paused_by_user: Some(false),
         }
     }
 
@@ -585,6 +599,7 @@ impl TaskMetadata {
             original_remote_path: None,
             owner_uid: None,
             failure_reason: None,
+            paused_by_user: Some(false),
         }
     }
 
@@ -651,6 +666,7 @@ impl TaskMetadata {
             original_remote_path: None,
             owner_uid: None,
             failure_reason: None,
+            paused_by_user: Some(false),
         }
     }
 
@@ -751,6 +767,21 @@ impl TaskMetadata {
     pub fn mark_failed(&mut self) {
         self.status = Some(TaskPersistenceStatus::Failed);
         self.touch();
+    }
+
+    /// 判定任务是否处于用户手动暂停（重启自动继续用）
+    ///
+    /// 旧数据（`paused_by_user == None`）保守推断：
+    /// - 下载：持久化状态为 `Paused` 视为手动暂停，其余视为重启前未完成
+    /// - 上传：旧版本暂停上传从不落盘，无法区分，一律视为手动暂停
+    pub fn resolve_paused_by_user(&self) -> bool {
+        match self.paused_by_user {
+            Some(v) => v,
+            None => match self.task_type {
+                TaskType::Download => self.status == Some(TaskPersistenceStatus::Paused),
+                _ => true,
+            },
+        }
     }
 
     /// 更新任务状态
@@ -1228,8 +1259,8 @@ mod tests {
             1024 * 1024,
             256 * 1024,
             4,
-            None,  // is_encrypted
-            None,  // encryption_key_version
+            None, // is_encrypted
+            None, // encryption_key_version
         );
 
         assert_eq!(metadata.task_type, TaskType::Download);
@@ -1246,8 +1277,8 @@ mod tests {
             2 * 1024 * 1024,
             512 * 1024,
             4,
-            None,  // encrypt_enabled
-            None,  // encryption_key_version
+            None, // encrypt_enabled
+            None, // encryption_key_version
         );
 
         assert_eq!(metadata.task_type, TaskType::Upload);
@@ -1266,14 +1297,17 @@ mod tests {
             "https://pan.baidu.com/s/xxx".to_string(),
             Some("1234".to_string()),
             "/save/path".to_string(),
-            true, // auto_download
+            true,                              // auto_download
             Some("test_file.zip".to_string()), // file_name
         );
 
         assert_eq!(metadata.task_type, TaskType::Transfer);
         assert_eq!(metadata.transfer_status, Some("checking_share".to_string()));
         assert_eq!(metadata.auto_download, Some(true));
-        assert_eq!(metadata.transfer_file_name, Some("test_file.zip".to_string()));
+        assert_eq!(
+            metadata.transfer_file_name,
+            Some("test_file.zip".to_string())
+        );
 
         // 设置转存状态
         metadata.set_transfer_status("downloading");
@@ -1288,7 +1322,10 @@ mod tests {
         assert_eq!(metadata.auto_download, Some(false));
 
         metadata.set_transfer_file_name("new_file.zip".to_string());
-        assert_eq!(metadata.transfer_file_name, Some("new_file.zip".to_string()));
+        assert_eq!(
+            metadata.transfer_file_name,
+            Some("new_file.zip".to_string())
+        );
 
         metadata.set_transfer_task_id("transfer_001".to_string());
         assert_eq!(metadata.transfer_task_id, Some("transfer_001".to_string()));
@@ -1316,13 +1353,21 @@ mod tests {
             "status": "pending"
         }"#;
 
-        let metadata: TaskMetadata = serde_json::from_str(legacy_json).expect("旧 .meta 必须可反序列化");
+        let metadata: TaskMetadata =
+            serde_json::from_str(legacy_json).expect("旧 .meta 必须可反序列化");
         assert_eq!(metadata.task_id, "legacy_001");
-        assert_eq!(metadata.owner_uid, None, "旧 .meta 反序列化后 owner_uid 必须为 None");
+        assert_eq!(
+            metadata.owner_uid, None,
+            "旧 .meta 反序列化后 owner_uid 必须为 None"
+        );
 
         // 序列化再反序列化（None 不应被写入 JSON）
         let json = serde_json::to_string(&metadata).expect("序列化失败");
-        assert!(!json.contains("owner_uid"), "owner_uid=None 不应写入 JSON，实际：{}", json);
+        assert!(
+            !json.contains("owner_uid"),
+            "owner_uid=None 不应写入 JSON，实际：{}",
+            json
+        );
 
         let round_trip: TaskMetadata = serde_json::from_str(&json).expect("回环失败");
         assert_eq!(round_trip.owner_uid, None);
@@ -1342,14 +1387,73 @@ mod tests {
             None,
             None,
         )
-            .with_owner_uid(7890123456);
+        .with_owner_uid(7890123456);
 
         assert_eq!(metadata.owner_uid, Some(7890123456));
 
         let json = serde_json::to_string(&metadata).expect("序列化失败");
-        assert!(json.contains("\"owner_uid\":7890123456"), "owner_uid 应被写入 JSON，实际：{}", json);
+        assert!(
+            json.contains("\"owner_uid\":7890123456"),
+            "owner_uid 应被写入 JSON，实际：{}",
+            json
+        );
 
         let parsed: TaskMetadata = serde_json::from_str(&json).expect("反序列化失败");
         assert_eq!(parsed.owner_uid, Some(7890123456));
+    }
+
+    fn legacy_meta(task_type: &str, status: &str) -> TaskMetadata {
+        let json = format!(
+            r#"{{
+                "task_id": "legacy",
+                "task_type": "{}",
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-01T00:00:00Z",
+                "status": "{}"
+            }}"#,
+            task_type, status
+        );
+        serde_json::from_str(&json).expect("旧 .meta 必须可反序列化")
+    }
+
+    /// 旧数据无 paused_by_user：下载按状态推断，上传一律视为手动暂停
+    #[test]
+    fn test_resolve_paused_by_user_legacy() {
+        let m = legacy_meta("download", "paused");
+        assert_eq!(m.paused_by_user, None);
+        assert!(m.resolve_paused_by_user());
+
+        assert!(!legacy_meta("download", "pending").resolve_paused_by_user());
+        assert!(!legacy_meta("download", "downloading").resolve_paused_by_user());
+
+        assert!(legacy_meta("upload", "uploading").resolve_paused_by_user());
+        assert!(legacy_meta("upload", "pending").resolve_paused_by_user());
+    }
+
+    /// 新数据：构造时为 Some(false)，显式标记优先于状态推断，且能回环落盘
+    #[test]
+    fn test_resolve_paused_by_user_explicit() {
+        let mut m = TaskMetadata::new_upload(
+            "u1".to_string(),
+            PathBuf::from("/local/a.bin"),
+            "/remote/a.bin".to_string(),
+            1024,
+            256,
+            4,
+            None,
+            None,
+        );
+        assert_eq!(m.paused_by_user, Some(false));
+        assert!(!m.resolve_paused_by_user());
+
+        m.paused_by_user = Some(true);
+        let parsed: TaskMetadata =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert!(parsed.resolve_paused_by_user());
+
+        // 系统暂停（抢占）只写 Paused 状态、不改标记 → 仍可自动继续
+        let mut d = legacy_meta("download", "paused");
+        d.paused_by_user = Some(false);
+        assert!(!d.resolve_paused_by_user());
     }
 }

@@ -689,6 +689,8 @@ impl AppState {
 
         // session_manager 仍保留为旧字段（过渡期），但不再读 session.json
         let _session_manager_guard = self.session_manager.lock().await;
+        // 重启自动继续计划：恢复阶段产出，等本函数末尾全部运行时依赖注入完成后再执行
+        let mut auto_resume_plan: Option<AutoResumePlan> = None;
         if let Some(mut user_auth) = active_user_opt {
             *self.current_user.write().await = Some(user_auth.clone());
 
@@ -1073,13 +1075,14 @@ impl AppState {
             self.init_cloud_dl_monitor().await;
 
             // 🔥 恢复任务
-            self.recover_tasks(
-                &manager_arc,
-                &upload_manager_arc,
-                &transfer_manager_arc,
-                &pm_arc,
-            )
-            .await;
+            auto_resume_plan = self
+                .recover_tasks(
+                    &manager_arc,
+                    &upload_manager_arc,
+                    &transfer_manager_arc,
+                    &pm_arc,
+                )
+                .await;
 
             // 恢复完成后才允许孤儿临时目录清理：之前任务表不全，白名单会漏
             crate::transfer::temp_cleanup::mark_recovery_done();
@@ -1135,6 +1138,17 @@ impl AppState {
 
         // 🔥 初始化分享同步管理器
         self.init_share_sync_manager().await;
+
+        // 🔥 重启自动继续：必须放在最后。加密任务依赖 init_autobackup_manager 注入的
+        // snapshot_manager / encryption_config_store，非 active 账号的文件夹下载依赖
+        // wire_manager_runtime_deps_for_uid 注入的 folder_manager —— 提前拉起会导致
+        // 加解密失败或槽位借调/回收降级。后台执行，避免大量任务时阻塞启动流程。
+        if let Some(plan) = auto_resume_plan {
+            let state = self.clone();
+            tokio::spawn(async move {
+                state.auto_resume_restored_tasks(plan).await;
+            });
+        }
 
         Ok(())
     }
@@ -1301,11 +1315,11 @@ impl AppState {
         upload_manager: &Arc<UploadManager>,
         transfer_manager: &Arc<TransferManager>,
         pm: &Arc<Mutex<PersistenceManager>>,
-    ) {
+    ) -> Option<AutoResumePlan> {
         let config = self.config.read().await;
         if !config.persistence.auto_recover_tasks {
             info!("任务自动恢复已禁用");
-            return;
+            return None;
         }
         drop(config);
 
@@ -1423,6 +1437,18 @@ impl AppState {
                     let mut failed = std::mem::take(&mut scan_result.failed_download_tasks);
                     scan_result.download_tasks.append(&mut failed);
                 }
+
+                // 🔥 重启自动继续：在任务交给各 Manager（恢复为暂停态）之前，
+                // 按持久化元数据挑出「重启前未完成、非手动暂停」的单文件任务
+                let auto_resume = self.config.read().await.persistence.auto_resume_on_restart;
+                let (auto_resume_downloads, auto_resume_uploads) = if auto_resume {
+                    (
+                        collect_auto_resume_candidates(&scan_result.download_tasks),
+                        collect_auto_resume_candidates(&scan_result.upload_tasks),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
 
                 // 清理已完成和无效的任务
                 if !scan_result.completed_tasks.is_empty() {
@@ -1615,11 +1641,113 @@ impl AppState {
                         total_success, total_failed, skipped
                     );
                 }
+
+                // 🔥 重启自动继续：只产出计划，由 load_initial_session 在运行时依赖
+                // 全部注入后执行（见该函数末尾）
+                auto_resume.then(|| AutoResumePlan {
+                    downloads: auto_resume_downloads,
+                    uploads: auto_resume_uploads,
+                    default_dm: Arc::clone(download_manager),
+                    default_um: Arc::clone(upload_manager),
+                })
             }
             Err(e) => {
                 error!("扫描可恢复任务失败: {}", e);
+                None
             }
         }
+    }
+
+    /// 🔥 重启自动继续：把恢复为暂停态的任务重新放回调度
+    ///
+    /// 单文件下载与文件夹下载共用下载槽位，按创建时间合并排序后依次继续，
+    /// 保持重启前的排队先后；上传单独一组。每个任务都走 `resume_task` /
+    /// `resume_folder`，与用户手动点「继续」完全一致（无空闲槽位时进入等待队列）。
+    async fn auto_resume_restored_tasks(&self, plan: AutoResumePlan) {
+        let AutoResumePlan {
+            downloads,
+            uploads,
+            default_dm,
+            default_um,
+        } = plan;
+        enum DownloadItem {
+            Single(AutoResumeCandidate),
+            Folder(String),
+        }
+
+        let folders = self.folder_download_manager.auto_resumable_folders().await;
+        if downloads.is_empty() && uploads.is_empty() && folders.is_empty() {
+            return;
+        }
+        info!(
+            "重启自动继续: {} 个下载, {} 个文件夹, {} 个上传",
+            downloads.len(),
+            folders.len(),
+            uploads.len()
+        );
+
+        let mut download_items: Vec<(i64, DownloadItem)> = downloads
+            .into_iter()
+            .map(|c| (c.created_at, DownloadItem::Single(c)))
+            .chain(
+                folders
+                    .into_iter()
+                    .map(|(id, created_at)| (created_at, DownloadItem::Folder(id))),
+            )
+            .collect();
+        download_items.sort_by_key(|(created_at, _)| *created_at);
+
+        let mut resumed = 0usize;
+        let mut failed = 0usize;
+        for (_, item) in download_items {
+            let result = match item {
+                DownloadItem::Single(c) => {
+                    let dm = match c.owner_uid {
+                        Some(raw) if raw != 0 => self.download_manager_for(Uid::new(raw)),
+                        _ => Some(Arc::clone(&default_dm)),
+                    };
+                    match dm {
+                        Some(dm) => dm.resume_task(&c.task_id).await,
+                        None => Err(anyhow::anyhow!("无对应 DownloadManager")),
+                    }
+                    .map_err(|e| (c.task_id, e))
+                }
+                DownloadItem::Folder(id) => self
+                    .folder_download_manager
+                    .resume_folder(&id)
+                    .await
+                    .map_err(|e| (id, e)),
+            };
+            match result {
+                Ok(()) => resumed += 1,
+                Err((id, e)) => {
+                    failed += 1;
+                    warn!("重启自动继续下载 {} 失败（保持暂停）: {}", id, e);
+                }
+            }
+        }
+
+        let mut uploads = uploads;
+        uploads.sort_by_key(|c| c.created_at);
+        for c in uploads {
+            let um = match c.owner_uid {
+                Some(raw) if raw != 0 => self.upload_manager_for(Uid::new(raw)),
+                _ => Some(Arc::clone(&default_um)),
+            };
+            let result = match um {
+                Some(um) => um.resume_task(&c.task_id).await,
+                None => Err(anyhow::anyhow!("无对应 UploadManager")),
+            };
+            match result {
+                Ok(()) => resumed += 1,
+                Err(e) => {
+                    failed += 1;
+                    warn!("重启自动继续上传 {} 失败（保持暂停）: {}", c.task_id, e);
+                }
+            }
+        }
+
+        info!("重启自动继续完成: {} 个已继续, {} 个失败", resumed, failed);
     }
 
     /// 🔥 初始化自动备份管理器
@@ -3761,5 +3889,108 @@ async fn seed_budget_scheduler(
             RequestedSource::User(up_threads)
         };
         bs.add_account(uid, vip, dl_req, up_req).await;
+    }
+}
+
+/// 重启自动继续计划（恢复阶段产出，启动流程末尾执行）
+struct AutoResumePlan {
+    downloads: Vec<AutoResumeCandidate>,
+    uploads: Vec<AutoResumeCandidate>,
+    /// owner_uid 缺失时的兜底 manager（与恢复阶段一致）
+    default_dm: Arc<DownloadManager>,
+    default_um: Arc<UploadManager>,
+}
+
+/// 重启自动继续候选（单文件下载 / 上传）
+struct AutoResumeCandidate {
+    task_id: String,
+    owner_uid: Option<u64>,
+    /// 创建时间（Unix 秒），用于保持重启前的排队先后
+    created_at: i64,
+}
+
+/// 从恢复扫描结果中挑出可自动继续的单文件任务
+///
+/// 排除：终态失败（保持失败，等用户重试）、自动备份 / 分享同步等内部任务（由各自模块恢复）、
+/// 文件夹子任务（随 `resume_folder` 一起继续）、用户手动暂停的任务。
+fn collect_auto_resume_candidates(
+    tasks: &[crate::persistence::RecoveredTask],
+) -> Vec<AutoResumeCandidate> {
+    use crate::persistence::types::TaskPersistenceStatus;
+    tasks
+        .iter()
+        .map(|t| &t.metadata)
+        .filter(|m| {
+            m.status != Some(TaskPersistenceStatus::Failed)
+                && !m.is_backup
+                && m.backup_config_id.is_none()
+                && m.group_id.is_none()
+                && !m.resolve_paused_by_user()
+        })
+        .map(|m| AutoResumeCandidate {
+            task_id: m.task_id.clone(),
+            owner_uid: m.owner_uid,
+            created_at: m.created_at.timestamp(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod auto_resume_tests {
+    use super::*;
+    use crate::persistence::types::TaskPersistenceStatus;
+    use crate::persistence::{RecoveredTask, TaskMetadata};
+    use bit_set::BitSet;
+
+    fn recovered(id: &str, edit: impl FnOnce(&mut TaskMetadata)) -> RecoveredTask {
+        let mut m = TaskMetadata::new_download(
+            id.to_string(),
+            1,
+            format!("/remote/{}", id),
+            std::path::PathBuf::from(format!("/local/{}", id)),
+            1024,
+            256,
+            4,
+            None,
+            None,
+        );
+        edit(&mut m);
+        RecoveredTask {
+            metadata: m,
+            completed_chunks: BitSet::new(),
+            chunk_md5s: None,
+            partial_progress: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn collect_skips_internal_failed_subtasks_and_user_paused() {
+        let tasks = vec![
+            recovered("normal", |_| {}),
+            recovered("system_paused", |m| {
+                m.set_status(TaskPersistenceStatus::Paused)
+            }),
+            recovered("user_paused", |m| m.paused_by_user = Some(true)),
+            recovered("failed", |m| m.set_status(TaskPersistenceStatus::Failed)),
+            recovered("backup", |m| m.is_backup = true),
+            recovered("share_sync", |m| {
+                m.backup_config_id = Some("share-sync:1".to_string())
+            }),
+            recovered("folder_sub", |m| m.group_id = Some("f1".to_string())),
+            recovered("legacy_paused", |m| {
+                m.paused_by_user = None;
+                m.set_status(TaskPersistenceStatus::Paused);
+            }),
+            recovered("legacy_running", |m| {
+                m.paused_by_user = None;
+                m.set_status(TaskPersistenceStatus::Downloading);
+            }),
+        ];
+        let mut ids: Vec<String> = collect_auto_resume_candidates(&tasks)
+            .into_iter()
+            .map(|c| c.task_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["legacy_running", "normal", "system_paused"]);
     }
 }

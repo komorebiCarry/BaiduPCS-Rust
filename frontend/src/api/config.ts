@@ -94,6 +94,8 @@ export interface PersistenceConfig {
   db_path?: string
   wal_flush_interval_ms?: number
   auto_recover_tasks?: boolean
+  /** 重启后自动继续未完成的任务（默认关闭，需 auto_recover_tasks 开启） */
+  auto_resume_on_restart?: boolean
   wal_retention_days?: number
   history_archive_hour?: number
   history_archive_minute?: number

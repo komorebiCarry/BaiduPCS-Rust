@@ -1082,6 +1082,14 @@ pub struct PersistenceConfig {
     #[serde(default = "default_auto_recover_tasks")]
     pub auto_recover_tasks: bool,
 
+    /// 重启后自动继续未完成的任务（默认关闭）
+    ///
+    /// 仅在 `auto_recover_tasks` 开启时生效。开启后，重启前未完成、且不是用户手动暂停的
+    /// 下载 / 上传 / 文件夹下载任务会在启动恢复后重新进入等待队列（仍受并发槽位限制）；
+    /// 用户手动暂停的任务保持暂停。自动备份、分享同步的内部任务由各自模块恢复，不受影响。
+    #[serde(default)]
+    pub auto_resume_on_restart: bool,
+
     /// WAL 文件保留天数（超过此天数的未完成任务 WAL 将被清理）
     #[serde(default = "default_wal_retention_days")]
     pub wal_retention_days: u64,
@@ -1139,6 +1147,7 @@ impl Default for PersistenceConfig {
             db_path: default_global_db_path(),
             wal_flush_interval_ms: default_wal_flush_interval_ms(),
             auto_recover_tasks: default_auto_recover_tasks(),
+            auto_resume_on_restart: false,
             wal_retention_days: default_wal_retention_days(),
             history_archive_hour: default_history_archive_hour(),
             history_archive_minute: default_history_archive_minute(),

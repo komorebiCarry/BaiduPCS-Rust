@@ -512,7 +512,7 @@ pub async fn pause_upload(
     }
 
     // skip_try_start_waiting = false，正常暂停行为（暂停后尝试启动等待队列中的任务）
-    match upload_manager.pause_task(&task_id, false).await {
+    match upload_manager.pause_task_by_user(&task_id, false).await {
         Ok(()) => {
             info!("暂停上传任务成功: {}", task_id);
             Ok(Json(ApiResponse::success("已暂停".to_string())))

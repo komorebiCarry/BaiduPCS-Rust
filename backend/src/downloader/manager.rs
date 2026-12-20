@@ -4215,6 +4215,30 @@ impl DownloadManager {
     ///   - `false`: 正常暂停，会尝试启动等待队列中的任务（默认行为）
     ///   - `true`: 回收借调槽位场景，不触发等待队列启动（槽位留给新任务）
     pub async fn pause_task(&self, task_id: &str, skip_try_start_waiting: bool) -> Result<()> {
+        self.pause_task_inner(task_id, skip_try_start_waiting, false)
+            .await
+    }
+
+    /// 用户手动暂停下载任务
+    ///
+    /// 与 `pause_task` 相同，额外持久化 `paused_by_user = true`，
+    /// 使「重启自动继续」跳过该任务。仅供用户操作入口（HTTP 接口、全部暂停）调用；
+    /// 抢占、回收槽位、自动备份等系统暂停继续走 `pause_task`。
+    pub async fn pause_task_by_user(
+        &self,
+        task_id: &str,
+        skip_try_start_waiting: bool,
+    ) -> Result<()> {
+        self.pause_task_inner(task_id, skip_try_start_waiting, true)
+            .await
+    }
+
+    async fn pause_task_inner(
+        &self,
+        task_id: &str,
+        skip_try_start_waiting: bool,
+        by_user: bool,
+    ) -> Result<()> {
         let task = self
             .tasks
             .read()
@@ -4297,6 +4321,9 @@ impl DownloadManager {
                 task_id,
                 |m| {
                     m.set_status(TaskPersistenceStatus::Paused);
+                    if by_user {
+                        m.paused_by_user = Some(true);
+                    }
                 },
             ) {
                 warn!("持久化暂停状态失败: {}", e);
@@ -5091,6 +5118,25 @@ impl DownloadManager {
         }
 
         info!("用户请求恢复下载任务: {}", task_id);
+
+        // 🔥 继续 = 不再是手动暂停；同步把持久化状态拉回 Pending
+        if let Some(ref pm) = self.persistence_manager {
+            use crate::persistence::types::TaskPersistenceStatus;
+            if let Err(e) = crate::persistence::metadata::update_metadata(
+                pm.lock().await.wal_dir(),
+                task_id,
+                |m| {
+                    // 注册前就失败的占位记录（total_chunks=0）保持 Failed：
+                    // 恢复扫描只凭 Failed 状态保留它们，改成 Pending 会被当作无效任务清理掉
+                    if m.total_chunks.unwrap_or(0) > 0 {
+                        m.set_status(TaskPersistenceStatus::Pending);
+                    }
+                    m.paused_by_user = Some(false);
+                },
+            ) {
+                warn!("持久化继续状态失败: {}", e);
+            }
+        }
 
         // 🔥 活跃计数 +1（Paused/Failed → Pending）
         self.inc_active();
@@ -6808,6 +6854,8 @@ impl DownloadManager {
                             id,
                             |m| {
                                 m.set_status(TaskPersistenceStatus::Paused);
+                                // batch_pause 只由「全部暂停」等用户入口调用
+                                m.paused_by_user = Some(true);
                             },
                         ) {
                             warn!("持久化暂停状态失败: {}", e);
@@ -6858,7 +6906,7 @@ impl DownloadManager {
             if paused_set.contains(id) {
                 continue;
             }
-            match self.pause_task(id, true).await {
+            match self.pause_task_by_user(id, true).await {
                 Ok(_) => results.push((id.clone(), true, None)),
                 Err(e) => results.push((id.clone(), false, Some(e.to_string()))),
             }
@@ -6887,7 +6935,7 @@ impl DownloadManager {
                 let fm_opt = self.folder_manager.read().await.clone();
                 if let Some(fm) = fm_opt {
                     for folder_id in &affected_folder_ids {
-                        if let Err(e) = fm.pause_folder(folder_id).await {
+                        if let Err(e) = fm.pause_folder_by_user(folder_id).await {
                             warn!(
                                 "批量暂停：文件夹 {} 状态更新失败（可能已暂停）: {}",
                                 folder_id, e
@@ -8154,6 +8202,7 @@ mod tests {
             db_path: "config/baidu-pcs.db".to_string(),
             wal_flush_interval_ms: 100,
             auto_recover_tasks: true,
+            auto_resume_on_restart: false,
             wal_retention_days: 7,
             history_archive_hour: 2,
             history_archive_minute: 0,
@@ -8320,6 +8369,7 @@ mod tests {
             db_path: "config/baidu-pcs.db".to_string(),
             wal_flush_interval_ms: 100,
             auto_recover_tasks: true,
+            auto_resume_on_restart: false,
             wal_retention_days: 7,
             history_archive_hour: 2,
             history_archive_minute: 0,
