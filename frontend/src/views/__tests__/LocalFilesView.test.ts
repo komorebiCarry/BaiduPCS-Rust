@@ -46,6 +46,7 @@ async function mountView() {
       stubs: {
         'el-table': true,
         'el-table-column': true,
+        FilePreviewDialog: true,
       },
     },
   })
@@ -133,6 +134,38 @@ describe('LocalFilesView 移动端多选', () => {
     wrapper.unmount()
   })
 
+  it('点击可预览的文件卡片打开预览，带上本地路径；不可预览的不打开', async () => {
+    const { listLocalFiles } = await import('@/api/localFiles')
+    const exe = makeEntry({ id: 'f3', name: 'setup.exe', path: '/downloads/setup.exe' })
+    vi.mocked(listLocalFiles).mockResolvedValueOnce({
+      entries: [folder, movie, doc, exe],
+      currentPath: '/downloads',
+      parentPath: null,
+      total: 4,
+      page: 0,
+      pageSize: 100,
+      hasMore: false,
+      permissionInfo: null,
+    })
+    const wrapper = await mountView()
+
+    await cardByName(wrapper, 'setup.exe').trigger('click')
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+
+    await cardByName(wrapper, '电影.mkv').trigger('click')
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(true)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewTarget).toEqual({
+      source: 'local', path: '/downloads/电影.mkv', name: '电影.mkv', size: 2048,
+    })
+    // 打开预览不影响勾选
+    expect(wrapper.find('.mobile-batch-bar').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
   it('全选当前已加载项，取消会清空并收起底栏', async () => {
     const wrapper = await mountView()
     await wrapper.findAll('.file-card-checkbox input')[0].setValue(true)
@@ -198,6 +231,52 @@ describe('LocalFilesView 移动端多选', () => {
     expect(wrapper.find('.mobile-file-card').exists()).toBe(false)
     expect(wrapper.find('.mobile-batch-bar').exists()).toBe(false)
     expect(wrapper.find('.toolbar-buttons').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('LocalFilesView 桌面端预览', () => {
+  beforeEach(async () => {
+    responsive.isMobile = false
+    const { listLocalFiles } = await import('@/api/localFiles')
+    vi.mocked(listLocalFiles).mockReset()
+    vi.mocked(listLocalFiles).mockResolvedValue({
+      entries: [folder, movie, doc],
+      currentPath: '/downloads',
+      parentPath: null,
+      total: 3,
+      page: 0,
+      pageSize: 100,
+      hasMore: false,
+      permissionInfo: null,
+    })
+  })
+
+  afterEach(() => {
+    responsive.isMobile = true
+    document.body.innerHTML = ''
+  })
+
+  it('单击文件行不打开预览（避免勾选时误触），双击打开', async () => {
+    const wrapper = await mountView()
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowClick(movie)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowDblClick(folder)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(false)
+
+    // @ts-expect-error setup 内部方法
+    wrapper.vm.handleRowDblClick(movie)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewVisible).toBe(true)
+    // @ts-expect-error setup 内部状态
+    expect(wrapper.vm.previewTarget.path).toBe('/downloads/电影.mkv')
+
     wrapper.unmount()
   })
 })

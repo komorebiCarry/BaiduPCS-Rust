@@ -9,34 +9,28 @@ vi.mock('@/utils/responsive', async () => {
 })
 
 vi.mock('@/api/stream', () => ({
-  createStreamTicket: vi.fn(),
+  createPreviewTicket: vi.fn(),
   toAbsoluteStreamUrl: (url: string) => `http://host${url}`,
 }))
 
-import { createStreamTicket } from '@/api/stream'
+import { createPreviewTicket, type PreviewTarget } from '@/api/stream'
 
-function makeFile(overrides: Record<string, unknown> = {}) {
+function makeFile(overrides: Partial<PreviewTarget> = {}): PreviewTarget {
   return {
+    source: 'remote',
+    uid: 7,
     fs_id: 9,
     path: '/v/a.mp4',
-    server_filename: 'a.mp4',
+    name: 'a.mp4',
     size: 100,
-    isdir: 0,
-    category: 1,
-    server_ctime: 0,
-    server_mtime: 0,
-    local_ctime: 0,
-    local_mtime: 0,
-    is_encrypted: false,
-    is_encrypted_folder: false,
     ...overrides,
-  }
+  } as PreviewTarget
 }
 
-function mountDialog(file: ReturnType<typeof makeFile>, uid: number | null = 7) {
+function mountDialog(target: PreviewTarget) {
   return mount(FilePreviewDialog, {
     attachTo: document.body,
-    props: { modelValue: true, file, uid },
+    props: { modelValue: true, target },
     global: {
       plugins: [ElementPlus],
       stubs: { TextPreview: true, ExternalPlayerMenu: true },
@@ -46,20 +40,18 @@ function mountDialog(file: ReturnType<typeof makeFile>, uid: number | null = 7) 
 
 describe('FilePreviewDialog', () => {
   afterEach(() => {
-    vi.mocked(createStreamTicket).mockReset()
+    vi.mocked(createPreviewTicket).mockReset()
     document.body.innerHTML = ''
   })
 
   it('按 uid 签发浏览器票据，视频用 <video> 播放并提供外部播放器', async () => {
-    vi.mocked(createStreamTicket).mockResolvedValue({
+    vi.mocked(createPreviewTicket).mockResolvedValue({
       ticket: 't', url: '/api/v1/stream/play/t/a.mp4', expires_in_secs: 1800, size: 100, mime: 'video/mp4',
     })
     const wrapper = mountDialog(makeFile())
     await flushPromises()
 
-    expect(createStreamTicket).toHaveBeenCalledWith({
-      uid: 7, fs_id: 9, path: '/v/a.mp4', purpose: 'in_browser',
-    })
+    expect(createPreviewTicket).toHaveBeenCalledWith(makeFile(), 'in_browser')
     const video = document.body.querySelector('video')
     expect(video?.getAttribute('src')).toBe('/api/v1/stream/play/t/a.mp4')
     expect(document.body.querySelector('external-player-menu-stub')).toBeTruthy()
@@ -68,7 +60,7 @@ describe('FilePreviewDialog', () => {
   })
 
   it('点关闭立刻停止播放并断开流，不等关闭动画结束', async () => {
-    vi.mocked(createStreamTicket).mockResolvedValue({
+    vi.mocked(createPreviewTicket).mockResolvedValue({
       ticket: 't', url: '/api/v1/stream/play/t/a.mp4', expires_in_secs: 1800, size: 100, mime: 'video/mp4',
     })
     const wrapper = mountDialog(makeFile())
@@ -85,20 +77,20 @@ describe('FilePreviewDialog', () => {
   })
 
   it('空文件不请求票据，直接显示空文件', async () => {
-    const wrapper = mountDialog(makeFile({ size: 0, path: '/a.txt', server_filename: 'a.txt' }))
+    const wrapper = mountDialog(makeFile({ size: 0, path: '/a.txt', name: 'a.txt' }))
     await flushPromises()
 
-    expect(createStreamTicket).not.toHaveBeenCalled()
+    expect(createPreviewTicket).not.toHaveBeenCalled()
     expect(document.body.textContent).toContain('空文件')
 
     wrapper.unmount()
   })
 
   it('浏览器播不了的格式不签发浏览器票据，只给外部播放器', async () => {
-    const wrapper = mountDialog(makeFile({ path: '/v/a.rmvb', server_filename: 'a.rmvb' }))
+    const wrapper = mountDialog(makeFile({ path: '/v/a.rmvb', name: 'a.rmvb' }))
     await flushPromises()
 
-    expect(createStreamTicket).not.toHaveBeenCalled()
+    expect(createPreviewTicket).not.toHaveBeenCalled()
     expect(document.body.textContent).toContain('请使用下方的外部播放器')
     expect(document.body.querySelector('external-player-menu-stub')).toBeTruthy()
 
@@ -106,12 +98,26 @@ describe('FilePreviewDialog', () => {
   })
 
   it('票据签发失败时显示错误', async () => {
-    vi.mocked(createStreamTicket).mockRejectedValue(new Error('文件不存在或与 fs_id 不符'))
-    const wrapper = mountDialog(makeFile({ path: '/a.png', server_filename: 'a.png' }))
+    vi.mocked(createPreviewTicket).mockRejectedValue(new Error('文件不存在或与 fs_id 不符'))
+    const wrapper = mountDialog(makeFile({ path: '/a.png', name: 'a.png' }))
     await flushPromises()
 
     expect(document.body.textContent).toContain('文件不存在或与 fs_id 不符')
     expect(document.body.querySelector('img')).toBeNull()
+
+    wrapper.unmount()
+  })
+
+  it('本地文件按路径签发票据，图片用 <img> 显示', async () => {
+    vi.mocked(createPreviewTicket).mockResolvedValue({
+      ticket: 't', url: '/api/v1/stream/play/t/b.png', expires_in_secs: 1800, size: 5, mime: 'image/png',
+    })
+    const target: PreviewTarget = { source: 'local', path: 'D:\\dl\\b.png', name: 'b.png', size: 5 }
+    const wrapper = mountDialog(target)
+    await flushPromises()
+
+    expect(createPreviewTicket).toHaveBeenCalledWith(target, 'in_browser')
+    expect(document.body.querySelector('img')?.getAttribute('src')).toBe('/api/v1/stream/play/t/b.png')
 
     wrapper.unmount()
   })

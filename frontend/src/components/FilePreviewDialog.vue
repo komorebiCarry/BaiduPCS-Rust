@@ -13,7 +13,7 @@
     <div class="preview-body">
       <div v-if="loading" v-loading="true" class="preview-placeholder" />
       <el-result v-else-if="error" icon="error" :title="error" />
-      <div v-else-if="file && file.size === 0" class="preview-placeholder">空文件</div>
+      <div v-else-if="target && target.size === 0" class="preview-placeholder">空文件</div>
       <template v-else-if="src">
         <div v-if="mediaError" class="preview-placeholder">
           {{ isMedia ? '浏览器无法播放此文件（编码可能不受支持），请使用下方的外部播放器' : '浏览器无法显示此文件' }}
@@ -47,7 +47,7 @@
             @error="mediaError = true"
         />
         <iframe v-else-if="info.kind === 'pdf'" :src="src" :title="displayName" class="preview-pdf" />
-        <TextPreview v-else-if="info.kind === 'text'" :src="src" :size="file?.size ?? 0" />
+        <TextPreview v-else-if="info.kind === 'text'" :src="src" :size="target?.size ?? 0" />
       </template>
       <div v-else-if="isMedia" class="preview-placeholder">
         浏览器无法直接播放此格式，请使用下方的外部播放器
@@ -63,8 +63,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { FileItem } from '@/api/file'
-import { createStreamTicket, toAbsoluteStreamUrl } from '@/api/stream'
+import { createPreviewTicket, toAbsoluteStreamUrl, type PreviewTarget } from '@/api/stream'
 import { getPreviewInfo, isMediaKind } from '@/utils/previewKind'
 import { useIsMobile } from '@/utils/responsive'
 import TextPreview from './preview/TextPreview.vue'
@@ -72,9 +71,8 @@ import ExternalPlayerMenu from './preview/ExternalPlayerMenu.vue'
 
 const props = defineProps<{
   modelValue: boolean
-  file: FileItem | null
-  /** 文件所属账号 */
-  uid: number | null
+  /** 网盘文件或下载目录内的本地文件；每次打开传入新对象 */
+  target: PreviewTarget | null
 }>()
 
 const emit = defineEmits<{
@@ -94,10 +92,10 @@ let externalUrl: Promise<string> | null = null
 /** 每次打开 / 关闭递增，丢弃过期的票据请求结果 */
 let version = 0
 
-const displayName = computed(() => props.file?.original_name || props.file?.server_filename || '')
+const displayName = computed(() => props.target?.name ?? '')
 const info = computed(() => getPreviewInfo(displayName.value))
 const isMedia = computed(() => isMediaKind(info.value.kind))
-const showExternal = computed(() => !!props.file && props.file.size > 0 && isMedia.value)
+const showExternal = computed(() => !!props.target && props.target.size > 0 && isMedia.value)
 
 function reset() {
   version++
@@ -125,24 +123,15 @@ function stopMedia() {
 
 async function open() {
   reset()
-  const file = props.file
-  if (!props.modelValue || !file) return
+  const target = props.target
+  if (!props.modelValue || !target) return
   // 空文件不请求（0 字节资源带 Range 会 416）；浏览器播不了的格式只给外部播放器
-  if (file.size === 0 || !info.value.browserPlayable) return
-  if (props.uid == null) {
-    error.value = '当前没有登录的账号'
-    return
-  }
+  if (target.size === 0 || !info.value.browserPlayable) return
 
   const current = version
   loading.value = true
   try {
-    const ticket = await createStreamTicket({
-      uid: props.uid,
-      fs_id: file.fs_id,
-      path: file.path,
-      purpose: 'in_browser',
-    })
+    const ticket = await createPreviewTicket(target, 'in_browser')
     if (current === version) src.value = ticket.url
   } catch (e) {
     if (current === version) error.value = e instanceof Error ? e.message : '加载失败'
@@ -152,15 +141,11 @@ async function open() {
 }
 
 function getExternalUrl(): Promise<string> {
-  const file = props.file
-  if (!file || props.uid == null) return Promise.reject(new Error('没有可播放的文件'))
+  const target = props.target
+  if (!target) return Promise.reject(new Error('没有可播放的文件'))
   if (!externalUrl) {
-    const request = createStreamTicket({
-      uid: props.uid,
-      fs_id: file.fs_id,
-      path: file.path,
-      purpose: 'external_player',
-    }).then((ticket) => toAbsoluteStreamUrl(ticket.url))
+    const request = createPreviewTicket(target, 'external_player')
+        .then((ticket) => toAbsoluteStreamUrl(ticket.url))
     // 失败后允许重试
     request.catch(() => {
       if (externalUrl === request) externalUrl = null
@@ -171,7 +156,7 @@ function getExternalUrl(): Promise<string> {
 }
 
 watch(
-    () => [props.modelValue, props.file?.fs_id, props.uid] as const,
+    () => [props.modelValue, props.target] as const,
     ([visible]) => {
       if (visible) {
         void open()

@@ -3,6 +3,7 @@
 //! `<video src>`、外部播放器等无法携带 `Authorization` 头，也不能把 JWT 放进 URL，
 //! 所以先用 Bearer 换一个短期、只能读单个文件的不透明票据，再把它放进媒体 URL。
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -35,16 +36,28 @@ impl TicketPurpose {
 /// 票据指向的网盘文件（签发时已按 uid 校验过 fs_id 与 path 对应）
 #[derive(Debug, Clone)]
 pub struct RemoteSource {
+    /// 文件所属账号，签发时确定，之后不再变
+    pub uid: Uid,
     pub fs_id: u64,
     pub path: String,
     pub size: u64,
 }
 
+/// 票据指向的下载目录内的本地文件（签发时已规范化并校验在下载目录内）
+#[derive(Debug, Clone)]
+pub struct LocalSource {
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub enum TicketSource {
+    Remote(RemoteSource),
+    Local(LocalSource),
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamTicket {
-    /// 文件所属账号，签发时确定，之后不再变
-    pub uid: Uid,
-    pub source: RemoteSource,
+    pub source: TicketSource,
     /// 预先算好的 Content-Type
     pub mime: String,
     pub display_name: String,
@@ -62,8 +75,7 @@ impl TicketStore {
     /// 签发票据，返回票据 ID。顺带清理已过期的票据
     pub fn issue(
         &self,
-        uid: Uid,
-        source: RemoteSource,
+        source: TicketSource,
         mime: String,
         display_name: String,
         purpose: TicketPurpose,
@@ -77,7 +89,6 @@ impl TicketStore {
         self.tickets.insert(
             id.clone(),
             StreamTicket {
-                uid,
                 source,
                 mime,
                 display_name,
@@ -101,9 +112,10 @@ impl TicketStore {
         Some(entry.clone())
     }
 
-    /// 吊销某账号的全部票据（账号删除时调用）
+    /// 吊销某账号的全部网盘文件票据（账号删除时调用）；本地文件票据不属于任何账号
     pub fn revoke_uid(&self, uid: Uid) {
-        self.tickets.retain(|_, t| t.uid != uid);
+        self.tickets
+            .retain(|_, t| !matches!(&t.source, TicketSource::Remote(r) if r.uid == uid));
     }
 }
 
@@ -116,27 +128,27 @@ pub fn redact(id: &str) -> &str {
 mod tests {
     use super::*;
 
-    fn source() -> RemoteSource {
-        RemoteSource {
+    fn source(uid: u64) -> TicketSource {
+        TicketSource::Remote(RemoteSource {
+            uid: Uid::new(uid),
             fs_id: 1,
             path: "/a.mp4".into(),
             size: 10,
-        }
+        })
     }
 
     #[test]
     fn test_issue_and_get() {
         let store = TicketStore::default();
         let id = store.issue(
-            Uid::new(7),
-            source(),
+            source(7),
             "video/mp4".into(),
             "a.mp4".into(),
             TicketPurpose::InBrowser,
         );
         assert_eq!(id.len(), 43);
         let t = store.get_and_touch(&id).unwrap();
-        assert_eq!(t.uid, Uid::new(7));
+        assert!(matches!(t.source, TicketSource::Remote(r) if r.uid == Uid::new(7)));
         assert!(store.get_and_touch("nope").is_none());
     }
 
@@ -144,8 +156,7 @@ mod tests {
     fn test_expired_ticket_is_rejected_and_removed() {
         let store = TicketStore::default();
         let id = store.issue(
-            Uid::new(7),
-            source(),
+            source(7),
             "video/mp4".into(),
             "a.mp4".into(),
             TicketPurpose::InBrowser,
@@ -158,22 +169,24 @@ mod tests {
     #[test]
     fn test_revoke_uid() {
         let store = TicketStore::default();
-        let a = store.issue(
-            Uid::new(1),
-            source(),
-            "x".into(),
-            "a".into(),
-            TicketPurpose::InBrowser,
-        );
+        let a = store.issue(source(1), "x".into(), "a".into(), TicketPurpose::InBrowser);
         let b = store.issue(
-            Uid::new(2),
-            source(),
+            source(2),
             "x".into(),
             "b".into(),
             TicketPurpose::ExternalPlayer,
         );
+        let local = store.issue(
+            TicketSource::Local(LocalSource {
+                path: PathBuf::from("/downloads/a.mp4"),
+            }),
+            "x".into(),
+            "c".into(),
+            TicketPurpose::InBrowser,
+        );
         store.revoke_uid(Uid::new(1));
         assert!(store.get_and_touch(&a).is_none());
         assert!(store.get_and_touch(&b).is_some());
+        assert!(store.get_and_touch(&local).is_some());
     }
 }

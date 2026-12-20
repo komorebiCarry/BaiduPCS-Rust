@@ -394,7 +394,7 @@ describe('FilesView 右键菜单', () => {
     // @ts-expect-error setup 内部状态
     expect(wrapper.vm.previewVisible).toBe(true)
     // @ts-expect-error setup 内部状态
-    expect(wrapper.vm.previewFile.fs_id).toBe(5)
+    expect(wrapper.vm.previewTarget).toMatchObject({ source: 'remote', uid: 1, fs_id: 5, name: 'v.mp4' })
 
     wrapper.unmount()
   })
@@ -429,7 +429,7 @@ describe('FilesView 右键菜单', () => {
     // @ts-expect-error setup 内部状态
     expect(wrapper.vm.previewVisible).toBe(true)
     // @ts-expect-error setup 内部状态
-    expect(wrapper.vm.previewFile.path).toBe('/docs/a.txt')
+    expect(wrapper.vm.previewTarget.path).toBe('/docs/a.txt')
 
     wrapper.unmount()
   })
@@ -443,7 +443,7 @@ describe('FilesView 右键菜单', () => {
     auth.activeUid = 2
     await nextTick()
     // @ts-expect-error setup 内部状态
-    expect(wrapper.vm.previewUid).toBe(1)
+    expect(wrapper.vm.previewTarget.uid).toBe(1)
 
     auth.activeUid = 1
     wrapper.unmount()

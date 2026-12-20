@@ -792,6 +792,13 @@ async fn main() -> anyhow::Result<()> {
                 web_auth::web_auth_middleware,
             )),
         )
+        .route(
+            "/local-ticket",
+            post(stream::handlers::issue_local_ticket).route_layer(middleware::from_fn_with_state(
+                web_auth_state.clone(),
+                web_auth::web_auth_middleware,
+            )),
+        )
         .route("/play/:ticket/:filename", get(stream::handlers::play))
         .with_state(app_state.clone());
 

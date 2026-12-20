@@ -460,8 +460,7 @@
     <!-- 在线预览 / 播放 -->
     <FilePreviewDialog
         v-model="previewVisible"
-        :file="previewFile"
-        :uid="previewUid"
+        :target="previewTarget"
     />
 
     <!-- 文件右键菜单 -->
@@ -610,6 +609,7 @@ import FileConflictDialog, {type ConflictChoice, type ConflictEntry} from '@/com
 import CrossAccountTransferDialog from '@/components/CrossAccountTransferDialog.vue'
 import FileTypeIcon from '@/components/FileTypeIcon.vue'
 import FilePreviewDialog from '@/components/FilePreviewDialog.vue'
+import type {PreviewTarget} from '@/api/stream'
 import {getPreviewInfo, isMediaKind} from '@/utils/previewKind'
 import type {CrossAccountJob, CrossAccountMode} from '@/api/crossAccount'
 import {useAuthStore} from '@/stores/auth'
@@ -938,9 +938,8 @@ function handleRowDblClick(row: FileItem) {
 // =====================================================
 
 const previewVisible = ref(false)
-const previewFile = ref<FileItem | null>(null)
-/** 打开预览时快照文件所属账号：弹窗开着时切换账号，不能拿新账号去签发旧文件的票据 */
-const previewUid = ref<number | null>(null)
+/** uid 是打开预览时的快照：弹窗开着时切换账号，不能拿新账号去签发旧文件的票据 */
+const previewTarget = ref<PreviewTarget | null>(null)
 
 /** 按显示名（加密文件用原始名）判断类型是否可预览；加密文件在 openPreview 里提示暂不支持 */
 function canPreview(file: FileItem): boolean {
@@ -952,8 +951,14 @@ function openPreview(file: FileItem) {
     ElMessage.warning('加密文件暂不支持在线预览')
     return
   }
-  previewFile.value = file
-  previewUid.value = authStore.activeUid
+  previewTarget.value = {
+    source: 'remote',
+    uid: authStore.activeUid,
+    fs_id: file.fs_id,
+    path: file.path,
+    name: getDisplayName(file),
+    size: file.size,
+  }
   previewVisible.value = true
 }
 

@@ -7,7 +7,7 @@ rust-version = "1.87"
 [dependencies]
 # Web框架（启用 WebSocket 支持）
 axum = { version = "0.7", features = ["ws"] }
-tower = "0.4"
+tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
 
 # 异步运行时
