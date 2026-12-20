@@ -711,8 +711,10 @@
                     <el-form-item label="加密音视频边下边解">
                       <el-switch v-model="formData.stream.progressive_decrypt" />
                       <div class="form-tip">
-                        开启后，在线播放加密音视频不必等下完一整块（约 16MB）并校验通过才开始输出，起播从十几秒降到秒级；
-                        代价是校验前的明文已先发给浏览器，文件被篡改时最坏花屏一帧后断流。保存后对下一次播放立即生效，无需重启
+                        开启后，加密音视频无需等整块（约 16MB）下载并校验完即可边下边播，起播和拖动更快（仍在本地解密，不会泄露密钥或内容）。保存后对下一次播放立即生效，无需重启。
+                        <div style="color: var(--el-color-danger, #f56c6c); margin-top: 4px">
+                          注意：完整性校验通过前的数据会先送进播放器，个人独享账号可放心开启；若与他人共享网盘账号，存在密文被篡改/投毒的风险，建议保持关闭。
+                        </div>
                       </div>
                     </el-form-item>
                   </template>

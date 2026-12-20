@@ -268,14 +268,15 @@ async fn poll_and_handle_success(
                     "检测到登录成功，准备保存会话: UID={}, 用户名={}",
                     user.uid, user.username
                 );
-                let mut session = state.session_manager.lock().await;
-
-                // 先保存基本会话信息
+                // 先保存基本会话信息（短持锁，避免在后续网络预热与管理器初始化期间长期占用 session_manager）
                 // 以下初始化任一步失败都返回 Failed 而不是 Success：账号尚未激活，
                 // 返回 Success 会让前端跳转到文件页但实际未登录（且终态结果会被缓存）
-                if let Err(e) = session.save_session(user).await {
-                    error!("❌ 保存会话失败: {}", e);
-                    return Ok(login_init_failed("保存会话失败", e));
+                {
+                    let mut session = state.session_manager.lock().await;
+                    if let Err(e) = session.save_session(user).await {
+                        error!("❌ 保存会话失败: {}", e);
+                        return Ok(login_init_failed("保存会话失败", e));
+                    }
                 }
 
                 info!(
@@ -339,8 +340,11 @@ async fn poll_and_handle_success(
 
                         // 更新内存和持久化
                         *state.current_user.write().await = Some(updated_user.clone());
-                        if let Err(e) = session.save_session(&updated_user).await {
-                            error!("保存预热 Cookie 失败: {}", e);
+                        {
+                            let mut session = state.session_manager.lock().await;
+                            if let Err(e) = session.save_session(&updated_user).await {
+                                error!("保存预热 Cookie 失败: {}", e);
+                            }
                         }
                     }
                     Err(e) => {
@@ -721,7 +725,13 @@ pub async fn logout(State(state): State<AppState>) -> Result<impl IntoResponse, 
     // 🔥 多账号删除编排（force 契约）
     // - active_uid = Some(uid)：删除该 uid + force shutdown 所有 per-uid Manager
     // - active_uid = None：跳过（已无活跃账号）
-    if let Some(active) = *state.active_uid.read().await {
+    //
+    // 注意：必须先读出 Option<Uid> 并释放 active_uid 读锁，不能写成
+    // `if let Some(active) = *state.active_uid.read().await { ... }`：
+    // Rust 2021 中 if let 条件里的临时 RwLockReadGuard 会延续到整个块结束，
+    // 导致 delete_account_helper -> set_active_uid 尝试获取 active_uid 写锁时自死锁。
+    let active = *state.active_uid.read().await;
+    if let Some(active) = active {
         if let Err(e) = delete_account_helper(&state, Some(active), true).await {
             error!("delete_account_helper(active) 失败: {}", e);
         }

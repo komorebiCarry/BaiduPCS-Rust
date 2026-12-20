@@ -116,11 +116,21 @@ export interface CookieLoginResult {
   message: string
 }
 
+/** Cookie 登录超时：后端会依次执行 BDUSS 校验、Web 预热（含重试）及管理器初始化 */
+const COOKIE_LOGIN_TIMEOUT_MS = 60000
+
+/** 登出超时：可能涉及清理活跃任务与历史记录 */
+const LOGOUT_TIMEOUT_MS = 30000
+
 /**
  * Cookie 登录
  */
 export async function cookieLogin(cookies: string): Promise<CookieLoginResult> {
-  const response = (await apiClient.post('/auth/cookie/login', { cookies })) as ApiResponse<UserAuth>
+  const response = (await apiClient.post(
+    '/auth/cookie/login',
+    { cookies },
+    { timeout: COOKIE_LOGIN_TIMEOUT_MS }
+  )) as ApiResponse<UserAuth>
   if (response.code !== 0 || !response.data) {
     throw new Error(response.message || 'Cookie 登录失败')
   }
@@ -131,5 +141,5 @@ export async function cookieLogin(cookies: string): Promise<CookieLoginResult> {
  * 登出
  */
 export async function logout(): Promise<void> {
-  await apiClient.post('/auth/logout')
+  await apiClient.post('/auth/logout', undefined, { timeout: LOGOUT_TIMEOUT_MS })
 }
