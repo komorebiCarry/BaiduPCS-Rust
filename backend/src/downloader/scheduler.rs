@@ -1156,7 +1156,8 @@ impl ChunkScheduler {
                                     };
 
                                     let finalize_result =
-                                        Self::finalize_download_output(&task_info_clone).await;
+                                        Self::finalize_download_output(&task_info_clone, my_epoch)
+                                            .await;
                                     let decrypt_result = match finalize_result {
                                         Ok(()) => {
                                             Self::try_decrypt_if_encrypted(
@@ -1903,19 +1904,36 @@ impl ChunkScheduler {
     }
 
     /// 下载完成后：校验临时文件大小 → 重命名为最终路径
-    async fn finalize_download_output(task_info: &TaskScheduleInfo) -> Result<()> {
-        // 全程持任务锁：重复的收尾协程在此串行，后到者必然看到先到者置位的
-        // output_finalized，不存在"已 rename、未置位"的可见窗口
-        let mut task = task_info.task.lock().await;
-        if task.output_finalized {
-            // 同一任务的另一个收尾协程已完成 rename（双 finalize race），按已完成处理
-            info!(
-                "任务 {} 的下载产物已收尾，跳过重复收尾: {:?}",
-                task.id, task.local_path
-            );
-            return Ok(());
-        }
-        let final_path = task.local_path.clone();
+    ///
+    /// `my_epoch` 为收尾协程启动时快照的 `decrypt_epoch`。持锁后发现 epoch 已变（收尾窗口内被暂停，
+    /// 恢复后重新准备了临时文件）或任务已删除，就不再 rename——临时文件已归新一轮调度所有，
+    /// handle_task_completion 会因同样的 epoch 检查走 Stale 分支，不写终态。
+    async fn finalize_download_output(task_info: &TaskScheduleInfo, my_epoch: u64) -> Result<()> {
+        // 全程持 output_lock：重复的收尾协程、删除任务的归属判定、重新准备下载都先取这把锁，
+        // 看不到"已 rename、未置位"的中间态。任务锁只在读写字段时短暂持有——rename 在网络盘 /
+        // 杀软拦截下可能耗时数秒，持任务锁会卡住暂停、删除、进度更新和任务列表
+        let output_lock = task_info.task.lock().await.output_lock.clone();
+        let _output_guard = output_lock.lock().await;
+        let final_path = {
+            let task = task_info.task.lock().await;
+            if task.decrypt_epoch != my_epoch || task.deletion_token.is_cancelled() {
+                anyhow::bail!(
+                    "任务 {} 收尾协程已过期（epoch {} -> {}），放弃 rename",
+                    task.id,
+                    my_epoch,
+                    task.decrypt_epoch
+                );
+            }
+            if task.output_finalized {
+                // 同一任务的另一个收尾协程已完成 rename（双 finalize race），按已完成处理
+                info!(
+                    "任务 {} 的下载产物已收尾，跳过重复收尾: {:?}",
+                    task.id, task.local_path
+                );
+                return Ok(());
+            }
+            task.local_path.clone()
+        };
 
         let metadata = tokio::fs::metadata(&task_info.output_path)
             .await
@@ -1934,7 +1952,7 @@ impl ChunkScheduler {
         tokio::fs::rename(&task_info.output_path, &final_path)
             .await
             .context("重命名临时下载文件失败")?;
-        task.output_finalized = true;
+        task_info.task.lock().await.output_finalized = true;
         info!(
             "✅ 临时文件已重命名: {:?} -> {:?}",
             task_info.output_path, final_path
@@ -2872,7 +2890,7 @@ mod tests {
         let info = issue192_schedule_info(task, CancellationToken::new()).await;
         assert!(!info.output_path.exists());
 
-        assert!(ChunkScheduler::finalize_download_output(&info)
+        assert!(ChunkScheduler::finalize_download_output(&info, 0)
             .await
             .is_err());
         assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"old!");
@@ -2892,12 +2910,12 @@ mod tests {
         )));
         let info = issue192_schedule_info(task.clone(), CancellationToken::new()).await;
         tokio::fs::write(&info.output_path, b"new!").await.unwrap();
-        ChunkScheduler::finalize_download_output(&info)
+        ChunkScheduler::finalize_download_output(&info, 0)
             .await
             .unwrap();
         assert!(task.lock().await.output_finalized);
 
-        ChunkScheduler::finalize_download_output(&info)
+        ChunkScheduler::finalize_download_output(&info, 0)
             .await
             .unwrap();
         assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new!");
@@ -2921,11 +2939,11 @@ mod tests {
         let (a, b) = tokio::join!(
             tokio::spawn({
                 let info = info.clone();
-                async move { ChunkScheduler::finalize_download_output(&info).await }
+                async move { ChunkScheduler::finalize_download_output(&info, 0).await }
             }),
             tokio::spawn({
                 let info = info.clone();
-                async move { ChunkScheduler::finalize_download_output(&info).await }
+                async move { ChunkScheduler::finalize_download_output(&info, 0).await }
             }),
         );
         a.unwrap().unwrap();
@@ -2952,7 +2970,7 @@ mod tests {
 
         // 临时文件不完整：校验失败，旧文件保持原样
         tokio::fs::write(&info.output_path, b"ne").await.unwrap();
-        assert!(ChunkScheduler::finalize_download_output(&info)
+        assert!(ChunkScheduler::finalize_download_output(&info, 0)
             .await
             .is_err());
         assert_eq!(
@@ -2962,10 +2980,35 @@ mod tests {
 
         // 临时文件完整：替换旧文件，临时文件消失
         tokio::fs::write(&info.output_path, b"new!").await.unwrap();
-        ChunkScheduler::finalize_download_output(&info)
+        ChunkScheduler::finalize_download_output(&info, 0)
             .await
             .unwrap();
         assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new!");
         assert!(!info.output_path.exists());
+    }
+
+    /// 过期的收尾协程（收尾窗口内被暂停、恢复后重新准备了临时文件）不得 rename 新一轮的临时文件
+    #[tokio::test]
+    async fn test_finalize_stale_epoch_does_not_rename() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let final_path = dir.path().join("stale.bin");
+        let task = Arc::new(Mutex::new(DownloadTask::new(
+            1,
+            "/stale.bin".into(),
+            final_path.clone(),
+            4,
+            crate::auth::Uid::default(),
+        )));
+        let info = issue192_schedule_info(task.clone(), CancellationToken::new()).await;
+        tokio::fs::write(&info.output_path, b"new!").await.unwrap();
+        let my_epoch = task.lock().await.decrypt_epoch;
+        task.lock().await.invalidate_decrypt_epoch();
+
+        assert!(ChunkScheduler::finalize_download_output(&info, my_epoch)
+            .await
+            .is_err());
+        assert!(info.output_path.exists());
+        assert!(!final_path.exists());
+        assert!(!task.lock().await.output_finalized);
     }
 }

@@ -94,6 +94,7 @@ async fn cleanup_deleted_task_files(
     has_resume_progress: bool,
     delete_file: bool,
     owns_encrypted_intermediate: bool,
+    removed: &mut Vec<std::path::PathBuf>,
 ) -> Result<()> {
     let completed = status_completed == Some(true);
     let encrypted_intermediate = !completed
@@ -106,7 +107,10 @@ async fn cleanup_deleted_task_files(
     let mut final_result = Ok(());
     if ((completed && delete_file) || encrypted_intermediate) && local_path.exists() {
         match tokio::fs::remove_file(local_path).await {
-            Ok(()) => info!("已删除本地文件: {:?}", local_path),
+            Ok(()) => {
+                info!("已删除本地文件: {:?}", local_path);
+                removed.push(local_path.to_path_buf());
+            }
             Err(e) => {
                 final_result = Err(anyhow::Error::new(e)
                     .context(format!("删除本地文件失败: {}", local_path.display())));
@@ -128,6 +132,7 @@ async fn cleanup_deleted_task_files(
                 warn!("清理下载临时文件失败: {:?} - {}", temp_path, e);
             } else {
                 info!("已清理下载临时文件: {:?}", temp_path);
+                removed.push(temp_path);
             }
         }
     }
@@ -5469,6 +5474,32 @@ impl DownloadManager {
     }
 
     pub async fn delete_task(&self, task_id: &str, delete_file: bool) -> Result<()> {
+        self.delete_task_inner(task_id, delete_file, &mut Vec::new())
+            .await
+    }
+
+    /// 同 [`Self::delete_task`]，并返回本次实际删除的本地文件（正式文件与临时文件）
+    ///
+    /// 供取消文件夹下载时沿实际删除的文件清理空目录：比在删除前对文件存在性拍快照准确——
+    /// 删除前面的子任务会释放槽位，排队的子任务可能在快照之后才启动并下完。
+    pub async fn delete_task_reporting_removed(
+        &self,
+        task_id: &str,
+        delete_file: bool,
+    ) -> (Vec<std::path::PathBuf>, Result<()>) {
+        let mut removed = Vec::new();
+        let result = self
+            .delete_task_inner(task_id, delete_file, &mut removed)
+            .await;
+        (removed, result)
+    }
+
+    async fn delete_task_inner(
+        &self,
+        task_id: &str,
+        delete_file: bool,
+        removed_files: &mut Vec<std::path::PathBuf>,
+    ) -> Result<()> {
         // 🔥 在删除前获取 group_id、is_backup 和活跃状态（用于事件通知和计数）
         // 同时取真实 owner_uid（共享 manager 下 self.owner_uid 不可靠）
         let (group_id, is_backup, was_active, task_owner_uid_raw) = {
@@ -5550,7 +5581,12 @@ impl DownloadManager {
             self.dec_active();
         }
 
+        // 持 output_lock 直到文件清理结束：等在飞的收尾 rename 完成，归属判定才能看到 rename 与
+        // output_finalized 一致的状态；清理结束前也不让收尾协程把临时文件 rename 到正式路径
+        let mut output_guard = None;
         if let Some(task) = removed_task {
+            let output_lock = task.lock().await.output_lock.clone();
+            output_guard = Some(output_lock.lock_owned().await);
             let t = task.lock().await;
             local_path = Some(t.local_path.clone());
             status_completed = Some(task_output_completed(&t));
@@ -5606,12 +5642,14 @@ impl DownloadManager {
                 has_resume_progress,
                 delete_file,
                 owns_intermediate,
+                removed_files,
             )
             .await;
             if let Err(ref e) = file_cleanup_result {
                 warn!("删除任务 {} 时清理本地文件失败: {:#}", task_id, e);
             }
         }
+        drop(output_guard);
 
         // 🔥 清理持久化文件
         if let Some(ref pm) = self.persistence_manager {
@@ -5797,7 +5835,12 @@ impl DownloadManager {
             self.dec_active();
         }
 
+        // 持 output_lock 直到文件清理结束：等在飞的收尾 rename 完成，归属判定才能看到 rename 与
+        // output_finalized 一致的状态；清理结束前也不让收尾协程把临时文件 rename 到正式路径
+        let mut output_guard = None;
         if let Some(task) = removed_task {
+            let output_lock = task.lock().await.output_lock.clone();
+            output_guard = Some(output_lock.lock_owned().await);
             let t = task.lock().await;
             local_path = Some(t.local_path.clone());
             status_completed = Some(task_output_completed(&t));
@@ -5827,12 +5870,14 @@ impl DownloadManager {
                 has_resume_progress,
                 delete_file,
                 owns_intermediate,
+                &mut Vec::new(),
             )
             .await
             {
                 warn!("批量删除任务 {} 时清理本地文件失败: {}", task_id, e);
             }
         }
+        drop(output_guard);
 
         // 清理持久化文件
         if let Some(ref pm) = self.persistence_manager {
@@ -6569,6 +6614,7 @@ impl DownloadManager {
             // 🔥 收尾/解密协程已 spawn 标记（历史任务无遗留协程，从 false 开始）
             finalize_spawned: false,
             output_finalized: false,
+            output_lock: Default::default(),
         })
     }
 
@@ -6668,29 +6714,36 @@ impl DownloadManager {
             for (id, task) in tasks.iter() {
                 let t = task.lock().await;
                 if t.status == TaskStatus::Failed && matches(&t) {
-                    removed.push((
-                        id.clone(),
-                        t.local_path.clone(),
-                        t.downloaded_size > 0,
-                        owns_encrypted_intermediate(&t),
-                    ));
+                    removed.push((id.clone(), task.clone()));
                 }
             }
-            for (id, _, _, _) in &removed {
+            for (id, _) in &removed {
                 tasks.remove(id);
             }
             removed
         };
 
-        for (id, local_path, has_resume_progress, owns_intermediate) in &removed {
-            let has_resume_progress = *has_resume_progress || self.has_persisted_progress(id).await;
+        for (id, task) in &removed {
+            // 持 output_lock 判定归属并清理，与收尾 rename / 重新准备输出串行（锁序：output_lock → 任务锁）
+            let output_lock = task.lock().await.output_lock.clone();
+            let _output_guard = output_lock.lock().await;
+            let (local_path, has_progress, owns_intermediate) = {
+                let t = task.lock().await;
+                (
+                    t.local_path.clone(),
+                    t.downloaded_size > 0,
+                    owns_encrypted_intermediate(&t),
+                )
+            };
+            let has_resume_progress = has_progress || self.has_persisted_progress(id).await;
             if let Err(e) = cleanup_deleted_task_files(
                 id,
-                local_path,
+                &local_path,
                 Some(false),
                 has_resume_progress,
                 false,
-                *owns_intermediate,
+                owns_intermediate,
+                &mut Vec::new(),
             )
             .await
             {
@@ -9225,6 +9278,52 @@ mod tests {
             assert!(!legacy.exists());
             assert_eq!(tokio::fs::read(&path).await.unwrap(), b"user-original");
         }
+    }
+
+    /// 删除任务报告实际删掉的文件：已完成任务的正式文件、未完成任务的临时文件；
+    /// 被保留的用户原文件不在其中
+    #[tokio::test]
+    async fn test_delete_task_reports_removed_files() {
+        let dir = TempDir::new().unwrap();
+        let manager = DownloadManager::new(create_mock_user_auth(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+
+        let done_path = dir.path().join("sub/done.bin");
+        tokio::fs::create_dir_all(done_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&done_path, b"done").await.unwrap();
+        let mut done =
+            DownloadTask::new(1, "/done.bin".into(), done_path.clone(), 4, Uid::default());
+        done.status = TaskStatus::Completed;
+
+        let user_path = dir.path().join("sub/user.bin");
+        tokio::fs::write(&user_path, b"user-original")
+            .await
+            .unwrap();
+        let mut paused =
+            DownloadTask::new(2, "/user.bin".into(), user_path.clone(), 13, Uid::default());
+        paused.status = TaskStatus::Paused;
+        let paused_temp =
+            crate::downloader::engine::build_download_temp_path(&user_path, &paused.id);
+        tokio::fs::write(&paused_temp, b"partial").await.unwrap();
+
+        let ids = [done.id.clone(), paused.id.clone()];
+        {
+            let mut tasks = manager.tasks.write().await;
+            tasks.insert(done.id.clone(), Arc::new(Mutex::new(done)));
+            tasks.insert(paused.id.clone(), Arc::new(Mutex::new(paused)));
+        }
+
+        let (removed_done, result) = manager.delete_task_reporting_removed(&ids[0], true).await;
+        result.unwrap();
+        assert_eq!(removed_done, vec![done_path.clone()]);
+
+        let (removed_paused, result) = manager.delete_task_reporting_removed(&ids[1], true).await;
+        result.unwrap();
+        assert_eq!(removed_paused, vec![paused_temp.clone()]);
+        assert_eq!(tokio::fs::read(&user_path).await.unwrap(), b"user-original");
     }
 
     /// 加密下载在下载完成、解密提交前被删除：`<uuid>.dat` 中间文件是本任务产物，

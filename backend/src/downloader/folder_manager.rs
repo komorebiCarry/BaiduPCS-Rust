@@ -337,7 +337,7 @@ fn retry_remove_temp_files(temp_files: &[PathBuf]) -> Vec<PathBuf> {
 /// 取消文件夹下载并删除文件的磁盘收尾（在 spawn_blocking 中执行）
 ///
 /// 1. 补删残留的子任务临时文件；
-/// 2. `existed_before` 中删除任务后已不存在的，即为子任务实际删掉的文件；
+/// 2. `removed_by_tasks` 为删除子任务时实际删掉的文件；
 /// 3. 删除已归档的已完成子任务文件；
 /// 4. 沿以上实际删除的文件清理变空的目录。
 ///
@@ -345,12 +345,12 @@ fn retry_remove_temp_files(temp_files: &[PathBuf]) -> Vec<PathBuf> {
 fn remove_folder_outputs_blocking(
     root: &Path,
     archived: &[PathBuf],
-    existed_before: Vec<PathBuf>,
+    removed_by_tasks: Vec<PathBuf>,
     temp_files: &[PathBuf],
     root_removable: bool,
 ) -> usize {
     let mut removed = retry_remove_temp_files(temp_files);
-    removed.extend(existed_before.into_iter().filter(|p| !p.exists()));
+    removed.extend(removed_by_tasks);
 
     let mut archived_removed = 0usize;
     for path in archived {
@@ -4124,34 +4124,20 @@ impl FolderDownloadManager {
         //   - 从 tasks HashMap 移除
         //   - 已完成子任务按 delete_files 删除正式文件；未完成子任务只删自己的临时文件，
         //     正式路径上的用户原文件保留
-        //   删除文件时，先记下各子任务名下存在的文件：删除后仍存在的即被保留（如用户原文件），
-        //   不存在的才算本次删掉的，后续只沿这些文件所在目录清理空目录。
-        //   文件系统检查放到阻塞线程池，避免大文件夹/网络盘上阻塞异步运行时。
+        //   各子任务返回自己实际删掉的文件，后续只沿这些文件所在目录清理空目录。不在删除前
+        //   对文件存在性拍快照：删除前面的子任务会释放槽位，排队的子任务可能在快照之后才
+        //   启动并下完，它的文件不在快照里，所在目录就会漏清理。
         let temp_files: Vec<PathBuf> = tasks
             .iter()
             .map(|t| crate::downloader::engine::build_download_temp_path(&t.local_path, &t.id))
             .collect();
-        let existed_before: Vec<PathBuf> = if delete_files {
-            let candidates: Vec<PathBuf> = tasks
-                .iter()
-                .flat_map(|t| {
-                    [
-                        t.local_path.clone(),
-                        crate::downloader::engine::build_legacy_download_temp_path(&t.local_path),
-                    ]
-                })
-                .chain(temp_files.iter().cloned())
-                .collect();
-            tokio::task::spawn_blocking(move || {
-                candidates.into_iter().filter(|p| p.exists()).collect()
-            })
-            .await
-            .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let mut removed_by_tasks: Vec<PathBuf> = Vec::new();
         for task in tasks {
-            if let Err(e) = download_manager.delete_task(&task.id, delete_files).await {
+            let (removed, result) = download_manager
+                .delete_task_reporting_removed(&task.id, delete_files)
+                .await;
+            removed_by_tasks.extend(removed);
+            if let Err(e) = result {
                 warn!("删除文件夹子任务 {} 失败: {:#}", task.id, e);
             }
         }
@@ -4181,7 +4167,7 @@ impl FolderDownloadManager {
                 self.delete_folder_download_outputs(
                     folder_id,
                     &root_path,
-                    existed_before,
+                    removed_by_tasks,
                     temp_files,
                     root_removable,
                 )
@@ -4226,7 +4212,7 @@ impl FolderDownloadManager {
 
     /// 删除一次文件夹下载产生的文件
     ///
-    /// 活跃子任务已由 `delete_task` 处理（`existed_before` 为删除前其名下存在的文件，
+    /// 活跃子任务已由 `delete_task` 处理（`removed_by_tasks` 为其实际删掉的文件，
     /// `temp_files` 为其专属临时文件，残留的会补删）；这里补删已归档（历史库）的
     /// 已完成子任务文件，再清理因此变空的目录。
     /// 历史记录不可用时只删活跃子任务的文件：宁可少删，也不误删用户文件。
@@ -4234,7 +4220,7 @@ impl FolderDownloadManager {
         &self,
         folder_id: &str,
         root: &Path,
-        existed_before: Vec<PathBuf>,
+        removed_by_tasks: Vec<PathBuf>,
         temp_files: Vec<PathBuf>,
         root_removable: bool,
     ) {
@@ -4263,7 +4249,7 @@ impl FolderDownloadManager {
             remove_folder_outputs_blocking(
                 &root_owned,
                 &archived,
-                existed_before,
+                removed_by_tasks,
                 &temp_files,
                 root_removable,
             )
@@ -6410,7 +6396,7 @@ mod tests {
     }
 
     /// 删除任务时没删掉的临时文件（句柄未释放）在收尾补删，补删后变空的目录一并清理；
-    /// 删除前存在、删除后消失的文件也算本次删除
+    /// 子任务报告删掉的文件所在目录同样清理
     #[test]
     fn test_folder_outputs_retry_leftover_temp_and_clean_its_dir() {
         let tmp = tempfile::TempDir::new().unwrap();

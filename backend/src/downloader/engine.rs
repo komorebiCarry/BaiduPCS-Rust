@@ -1819,8 +1819,23 @@ impl DownloadEngine {
             _ => (total_size, chunk_size),
         };
 
-        let (output_path, output_reused) = self
-            .prepare_download_output_path(
+        // 持 output_lock 准备输出文件：与收尾协程的 rename 串行，output_finalized 与正式路径上的
+        // 文件状态一致。接管（或放弃接管）后立即复位 output_finalized——接管后产物已回到临时路径；
+        // 没接管时上一轮的收尾标记同样作废，后续任何失败都不能再让清理逻辑认领正式路径上的文件
+        let (output_path, output_reused) = {
+            let output_lock = task.lock().await.output_lock.clone();
+            let _output_guard = output_lock.lock().await;
+            let owns_encrypted_output = {
+                let mut t = task.lock().await;
+                let owns = t.output_finalized && t.is_encrypted;
+                t.output_finalized = false;
+                owns
+            };
+            if owns_encrypted_output {
+                self.reclaim_finalized_output(&local_path, &task_id, total_size)
+                    .await;
+            }
+            self.prepare_download_output_path(
                 &local_path,
                 &task_id,
                 total_size,
@@ -1828,7 +1843,8 @@ impl DownloadEngine {
                 &cancellation_token,
             )
             .await
-            .context("准备本地文件失败")?;
+            .context("准备本地文件失败")?
+        };
 
         // 7. 创建分片管理器
         let chunk_manager = Arc::new(Mutex::new(ChunkManager::new(
@@ -1851,8 +1867,6 @@ impl DownloadEngine {
                 );
                 t.downloaded_size = 0;
             }
-            // 新一轮下载写入新的临时文件，上一轮的收尾标记作废
-            t.output_finalized = false;
             t.mark_downloading();
         }
 
@@ -3175,6 +3189,38 @@ impl DownloadEngine {
             info!("文件准备完成: {:?}, 大小: {} bytes", path, size);
         }
         Ok(())
+    }
+
+    /// 接管本任务已收尾到正式路径的加密产物
+    ///
+    /// 加密任务收尾后正式路径上是本任务下载的密文，解密失败后重试时把它改名回临时路径，
+    /// 断点进度随之沿用，不必整份重新下载。仅在调用方确认归属（`output_finalized` 且为
+    /// 加密任务）、持 `output_lock` 时调用；文件名不是加密文件名、临时文件已存在或大小不符时
+    /// 不动正式路径上的文件。接管失败只告警，回退为常规准备流程（重新下载）。
+    async fn reclaim_finalized_output(&self, final_path: &Path, task_id: &str, size: u64) {
+        let is_encrypted_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::encryption::EncryptionService::is_encrypted_filename);
+        if !is_encrypted_name {
+            return;
+        }
+
+        let temp_path = build_download_temp_path(final_path, task_id);
+        let _guard = self.fs_lock.lock().await;
+        if regular_file_len(&temp_path).is_some() || regular_file_len(final_path) != Some(size) {
+            return;
+        }
+        match tokio::fs::rename(final_path, &temp_path).await {
+            Ok(()) => info!(
+                "接管已收尾的加密下载产物以续传: {:?} -> {:?}",
+                final_path, temp_path
+            ),
+            Err(e) => warn!(
+                "接管已收尾的加密下载产物失败，将重新下载: {:?}, 错误: {}",
+                final_path, e
+            ),
+        }
     }
 
     /// 准备任务专属的下载临时文件
@@ -4530,5 +4576,69 @@ mod tests {
             .is_err());
         assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"keep-me");
         assert!(!build_download_temp_path(&final_path, "task-5").exists());
+    }
+
+    /// 加密任务上一轮已收尾（解密失败后重试）：正式路径上本任务的密文要接管回临时路径续用，
+    /// 而不是整文件重下、把它遗留在正式路径上
+    #[tokio::test]
+    async fn test_reclaim_finalized_encrypted_output() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let final_path = dir.path().join("a1b2c3d4-e5f6-7890-abcd-ef1234567890.dat");
+        tokio::fs::write(&final_path, b"ciphertext").await.unwrap();
+
+        let engine = overwrite_test_engine();
+        engine
+            .reclaim_finalized_output(&final_path, "task-8", 10)
+            .await;
+        let (path, reused) = engine
+            .prepare_download_output_path(
+                &final_path,
+                "task-8",
+                10,
+                true,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(reused);
+        assert_eq!(path, build_download_temp_path(&final_path, "task-8"));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"ciphertext");
+        assert!(!final_path.exists());
+    }
+
+    /// 非加密文件名、大小对不上、临时文件已存在：都不得动正式路径上的文件
+    #[tokio::test]
+    async fn test_reclaim_skips_non_encrypted_mismatched_or_existing_temp() {
+        let cases = [
+            ("report.pdf", 13u64, false),
+            ("a1b2c3d4-e5f6-7890-abcd-ef1234567890.dat", 99, false),
+            ("a1b2c3d4-e5f6-7890-abcd-ef1234567890.dat", 13, true),
+        ];
+        for (name, size, temp_exists) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            let final_path = dir.path().join(name);
+            tokio::fs::write(&final_path, b"user-original")
+                .await
+                .unwrap();
+            let temp_path = build_download_temp_path(&final_path, "task-9");
+            if temp_exists {
+                tokio::fs::write(&temp_path, b"partial-temp!")
+                    .await
+                    .unwrap();
+            }
+
+            let engine = overwrite_test_engine();
+            engine
+                .reclaim_finalized_output(&final_path, "task-9", size)
+                .await;
+
+            assert_eq!(
+                tokio::fs::read(&final_path).await.unwrap(),
+                b"user-original",
+                "name={name} size={size} temp_exists={temp_exists}"
+            );
+            assert_eq!(temp_path.exists(), temp_exists, "name={name}");
+        }
     }
 }

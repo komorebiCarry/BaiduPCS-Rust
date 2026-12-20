@@ -238,14 +238,24 @@ pub struct DownloadTask {
     pub finalize_spawned: bool,
     /// 本轮下载产物已由收尾协程 rename 到正式路径
     ///
-    /// 在 `finalize_download_output` 持任务锁的同一段内与 rename 一起置位：
+    /// 在 `finalize_download_output` 持 [`Self::output_lock`] 的同一段内与 rename 一起置位：
     /// - 重复的收尾协程见此标记直接按已完成返回（双 finalize 幂等，不再靠 mtime 推测）；
-    /// - 删除任务时据此（或 Decrypting）确认正式路径上的加密中间文件是本任务产物。
+    /// - 删除 / 清除失败任务时据此（或 Decrypting）确认正式路径上的加密中间文件是本任务产物；
+    /// - 加密任务重新准备下载时据此接管正式路径上本任务的密文续用（解密失败后重试）。
     ///
-    /// 每轮重新准备下载（`prepare_for_scheduling` 标记下载中）时复位。
+    /// 每轮重新准备下载（`prepare_for_scheduling`）在接管判定后立即复位。
     /// 仅 `#[serde(skip)]`：重启后从 false 开始，只会少认、不会误认。
     #[serde(skip)]
     pub output_finalized: bool,
+    /// 串行化「临时文件 ↔ 正式路径」的文件操作与 `output_finalized` 的读写
+    ///
+    /// 收尾的 rename 在网络盘 / 杀软拦截下可能耗时数秒，不能持任务锁做，否则暂停、
+    /// 删除、进度更新、任务列表都会被卡住。只有关心「已 rename、未置位」中间态的
+    /// 路径才取这把锁：收尾协程、删除 / 清除失败任务的归属判定、`prepare_for_scheduling`。
+    ///
+    /// 加锁顺序：先 `output_lock` 后任务锁；持任务锁时不得再等 `output_lock`。
+    #[serde(skip)]
+    pub output_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DownloadTask {
@@ -302,6 +312,7 @@ impl DownloadTask {
             // 🔥 收尾/解密协程已 spawn 标记初始化
             finalize_spawned: false,
             output_finalized: false,
+            output_lock: Default::default(),
         }
     }
 
