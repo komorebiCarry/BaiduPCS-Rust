@@ -955,3 +955,38 @@ impl<T> OptionalExtension<T> for std::result::Result<T, rusqlite::Error> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_only_removes_matching_unfinished_snapshots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = BackupRecordManager::new(&dir.path().join("backup.db"))?;
+        let conn = db.get_conn()?;
+        for (config, name, status) in [
+            ("cfg", "a", "pending"),
+            ("cfg", "b", "pending"),
+            ("cfg", "done", "completed"),
+            ("other", "a", "pending"),
+        ] {
+            conn.execute(
+                "INSERT INTO encryption_snapshots (config_id, original_path, original_name,
+                 encrypted_name, status, remote_path, created_at, updated_at)
+                 VALUES (?1, '/', ?2, ?2, ?3, '/' || ?2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                params![config, name, status],
+            )?;
+        }
+
+        db.delete_snapshots_by_encrypted_names("cfg", &["a".into(), "done".into()])?;
+        let mut stmt = conn.prepare(
+            "SELECT config_id || ':' || encrypted_name FROM encryption_snapshots ORDER BY 1",
+        )?;
+        let remaining = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(remaining, ["cfg:b", "cfg:done", "other:a"]);
+        Ok(())
+    }
+}

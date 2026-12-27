@@ -2278,6 +2278,42 @@ mod tests {
             .is_empty());
     }
 
+    #[test]
+    fn clear_upload_history_preserves_backups_and_respects_owner() -> Result<()> {
+        let dir = TempDir::new()?;
+        let db = HistoryDbManager::new(&dir.path().join("h.db"))?;
+        for (id, uid, backup) in [
+            ("normal", 1, false),
+            ("backup", 1, true),
+            ("other", 2, false),
+        ] {
+            let mut task = TaskMetadata::new_upload(
+                id.into(),
+                "/l".into(),
+                "/r".into(),
+                10,
+                10,
+                1,
+                None,
+                None,
+            );
+            task.owner_uid = Some(uid);
+            task.is_backup = backup;
+            task.mark_completed();
+            db.add_task_to_history(&task)?;
+        }
+
+        db.remove_tasks_by_type_status_owner("upload", "completed", Some(1))?;
+        assert!(!db.task_exists_in_history("normal")?);
+        assert!(db.task_exists_in_history("backup")?);
+        assert!(db.task_exists_in_history("other")?);
+
+        db.remove_tasks_by_type_and_status("upload", "completed")?;
+        assert!(!db.task_exists_in_history("other")?);
+        assert!(db.task_exists_in_history("backup")?);
+        Ok(())
+    }
+
     /// 菜单进度统计用的轻量查询：已完成、非备份，按类型区分，并标出是否属于文件夹
     #[test]
     fn test_list_recent_completed_task_ids() {
