@@ -645,7 +645,11 @@ impl BackupRecordManager {
     /// 批量删除指定加密文件名的快照记录
     ///
     /// 当取消备份任务时调用，清理该任务中已创建但未完成的加密映射记录
-    pub fn delete_snapshots_by_encrypted_names(&self, encrypted_names: &[String]) -> Result<usize> {
+    pub fn delete_snapshots_by_encrypted_names(
+        &self,
+        config_id: &str,
+        encrypted_names: &[String],
+    ) -> Result<usize> {
         if encrypted_names.is_empty() {
             return Ok(0);
         }
@@ -653,22 +657,16 @@ impl BackupRecordManager {
         let conn = self.get_conn()?;
 
         // 构建 IN 子句的占位符
-        let placeholders: Vec<String> = encrypted_names.iter()
-            .map(|_| "?".to_string())
-            .collect();
-        let placeholders_str = placeholders.join(", ");
-
-        let sql = format!(
-            "DELETE FROM encryption_snapshots WHERE encrypted_name IN ({})",
-            placeholders_str
-        );
-
-        let params: Vec<&dyn rusqlite::ToSql> = encrypted_names
-            .iter()
-            .map(|s| s as &dyn rusqlite::ToSql)
-            .collect();
-
-        let deleted = conn.execute(&sql, params.as_slice())?;
+        let mut deleted = 0;
+        for names in encrypted_names.chunks(500) {
+            let placeholders = vec!["?"; names.len()].join(", ");
+            let sql = format!(
+                "DELETE FROM encryption_snapshots WHERE config_id = ? AND is_directory = 0
+                 AND status IN ('pending', 'uploading', 'failed') AND encrypted_name IN ({placeholders})"
+            );
+            let values = std::iter::once(config_id).chain(names.iter().map(String::as_str));
+            deleted += conn.execute(&sql, rusqlite::params_from_iter(values))?;
+        }
 
         if deleted > 0 {
             tracing::info!("已删除 {} 条加密快照记录", deleted);

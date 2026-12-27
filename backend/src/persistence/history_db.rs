@@ -980,7 +980,8 @@ impl HistoryDbManager {
             .map_err(|e| anyhow!("获取数据库锁失败: {}", e))?;
 
         let deleted = conn.execute(
-            "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2",
+            "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2
+             AND (task_type != 'upload' OR is_backup = 0)",
             params![task_type, status],
         )?;
 
@@ -1013,11 +1014,13 @@ impl HistoryDbManager {
 
         let deleted = match owner_uid {
             Some(uid) => conn.execute(
-                "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2 AND owner_uid = ?3",
+                "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2 AND owner_uid = ?3
+                 AND (task_type != 'upload' OR is_backup = 0)",
                 params![task_type, status, uid as i64],
             )?,
             None => conn.execute(
-                "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2",
+                "DELETE FROM task_history WHERE task_type = ?1 AND status = ?2
+                 AND (task_type != 'upload' OR is_backup = 0)",
                 params![task_type, status],
             )?,
         };

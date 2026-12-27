@@ -23,6 +23,7 @@ import type { DownloadConflictStrategy } from '@/api/download'
 import FilePickerModal from '@/components/FilePicker/FilePickerModal.vue'
 import NetdiskPathSelector from '@/components/NetdiskPathSelector.vue'
 import BackupTaskDetail from '@/components/BackupTaskDetail.vue'
+import { confirmBackupCancel, isUnfinished } from '@/composables/useBackupUploads'
 import { getWebSocketClient, connectWebSocket, type ConnectionState } from '@/utils/websocket'
 import { useIsMobile } from '@/utils/responsive'
 import { createAdaptivePoller } from '@/utils/backendHealth'
@@ -91,6 +92,9 @@ const remoteFsId = ref(0)
 const showTaskDetail = ref(false)
 const selectedTasks = ref<BackupTask[]>([])  // 改为任务列表
 const selectedConfigName = ref('')
+let historyRequest = 0
+let detailRequest = 0
+const activeRequests = new Map<string, symbol>()
 
 // 下载备份时禁用监听选项
 const isDownloadBackup = computed(() => newConfig.value.direction === 'download')
@@ -142,7 +146,11 @@ async function loadActiveTasksForAllConfigs() {
 // 为单个配置加载活跃任务和文件任务
 async function loadActiveTaskForConfig(configId: string) {
   try {
+    const request = Symbol()
+    activeRequests.set(configId, request)
     const { tasks: taskList } = await listBackupTasks(configId, 1, 1)
+    if (activeRequests.get(configId) !== request) return
+    activeRequests.delete(configId)
     // 找到活跃的任务（非完成、非取消、非失败状态）
     const activeTask = taskList.find(t =>
         !['completed', 'cancelled', 'failed', 'partially_completed'].includes(t.status)
@@ -432,6 +440,7 @@ function handleLocalPathConfirm(path: string) {
 
 // 打开任务详情（传入任务列表）
 function openTaskDetail(tasks: BackupTask[], configName: string) {
+  detailRequest++
   selectedTasks.value = tasks
   selectedConfigName.value = configName
   showTaskDetail.value = true
@@ -439,8 +448,10 @@ function openTaskDetail(tasks: BackupTask[], configName: string) {
 
 // 打开历史任务（获取所有任务并打开详情）
 async function openHistoryTasks(config: BackupConfig) {
+  const request = ++historyRequest
   try {
     const { tasks } = await listBackupTasks(config.id, 1, 50)
+    if (request !== historyRequest) return
     if (tasks.length > 0) {
       // 打开任务列表详情
       openTaskDetail(tasks, config.name)
@@ -473,20 +484,34 @@ async function handleTaskDetailResume(taskId: string) {
   }
 }
 
+const cancellingIds = ref(new Set<string>())
+
 async function handleTaskDetailCancel(taskId: string) {
   const task = selectedTasks.value.find(t => t.id === taskId)
-  const configId = task?.config_id
-  if (configId) {
-    await handleCancelTask(taskId, configId)
-    await refreshSelectedTasks(configId)
+  if (!task || !isUnfinished(task) || cancellingIds.value.has(taskId)) return
+  cancellingIds.value.add(taskId)
+  try {
+    if (!await confirmBackupCancel(task, selectedConfigName.value)) return
+    if (!showTaskDetail.value || !selectedTasks.value.some(t => t.id === taskId && isUnfinished(t))) return
+    await cancelBackupTask(taskId)
+    const current = selectedTasks.value.find(t => t.id === taskId)
+    if (current) current.status = 'cancelled'
+    ElMessage.success('已取消本次备份')
+    await Promise.all([loadActiveTaskForConfig(task.config_id), refreshSelectedTasks(task.config_id)])
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '取消任务失败')
+  } finally {
+    cancellingIds.value.delete(taskId)
   }
 }
 
 // 刷新选中的任务列表
 async function refreshSelectedTasks(configId: string) {
+  if (!showTaskDetail.value || selectedTasks.value[0]?.config_id !== configId) return
+  const request = ++detailRequest
   try {
     const { tasks } = await listBackupTasks(configId, 1, 50)
-    selectedTasks.value = tasks
+    if (request === detailRequest) selectedTasks.value = tasks
   } catch (e: any) {
     console.error('刷新任务列表失败:', e)
   }
@@ -637,6 +662,7 @@ function handleBackupEvent(event: BackupEvent) {
       findConfigIdByTaskId(event.task_id).then(foundConfigId => {
         if (foundConfigId) {
           loadActiveTaskForConfig(foundConfigId)
+          if (selectedTasks.value.some(t => t.id === event.task_id)) refreshSelectedTasks(foundConfigId)
         }
       })
       loadData() // 刷新整体状态
@@ -659,6 +685,7 @@ function handleBackupEvent(event: BackupEvent) {
       findConfigIdByTaskId(event.task_id).then(foundConfigId => {
         if (foundConfigId) {
           loadActiveTaskForConfig(foundConfigId)
+          if (selectedTasks.value.some(t => t.id === event.task_id)) refreshSelectedTasks(foundConfigId)
         }
       })
       break
@@ -966,6 +993,11 @@ function cleanupWebSocket() {
 // ==================== 生命周期 ====================
 
 function handleActiveChanged() {
+  historyRequest++
+  detailRequest++
+  activeRequests.clear()
+  showTaskDetail.value = false
+  selectedTasks.value = []
   loadData()
 }
 
@@ -1531,6 +1563,7 @@ watch(hasActiveTask, () => {
     <BackupTaskDetail
         v-model="showTaskDetail"
         :tasks="selectedTasks"
+        :pending-ids="cancellingIds"
         :config-name="selectedConfigName"
         @pause="handleTaskDetailPause"
         @resume="handleTaskDetailResume"

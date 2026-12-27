@@ -21,6 +21,7 @@ const props = defineProps<{
   modelValue: boolean
   tasks: BackupTask[]  // 改为任务列表
   configName?: string
+  pendingIds?: Set<string>
 }>()
 
 const emit = defineEmits<{
@@ -45,6 +46,7 @@ const fileTasksTotal = ref(0)
 const fileTasksPage = ref(1)
 const fileTasksPageSize = ref(20)
 const fileTasksLoading = ref(false)
+let fileRequest = 0
 const activeTab = ref('overview') // 'overview' | 'files'
 const retryingFileId = ref<string | null>(null)
 
@@ -183,8 +185,12 @@ const canResume = computed(() => {
 })
 
 // 监听任务列表变化，重置选中索引
-watch(() => props.tasks, (newTasks) => {
-  if (newTasks.length > 0) {
+watch(() => props.tasks, (newTasks, oldTasks) => {
+  const selectedId = oldTasks?.[selectedTaskIndex.value]?.id
+  const index = newTasks.findIndex(t => t.id === selectedId)
+  if (index >= 0) {
+    selectedTaskIndex.value = index
+  } else {
     // 默认选中第一个（最新的）任务
     selectedTaskIndex.value = 0
   }
@@ -193,6 +199,7 @@ watch(() => props.tasks, (newTasks) => {
 // 监听选中任务变化，重置并加载文件任务列表
 watch(() => task.value?.id, async (newId, oldId) => {
   if (newId !== oldId) {
+    fileRequest++
     fileTasks.value = []
     fileTasksTotal.value = 0
     fileTasksPage.value = 1
@@ -281,16 +288,19 @@ onUnmounted(() => {
 async function loadFileTasks() {
   if (!task.value) return
 
+  const request = ++fileRequest
   fileTasksLoading.value = true
   try {
     const response = await listFileTasks(task.value.id, fileTasksPage.value, fileTasksPageSize.value)
+    if (request !== fileRequest) return
     fileTasks.value = response.file_tasks
     fileTasksTotal.value = response.total
   } catch (error) {
+    if (request !== fileRequest) return
     ElMessage.error('加载文件任务列表失败')
     console.error('Failed to load file tasks:', error)
   } finally {
-    fileTasksLoading.value = false
+    if (request === fileRequest) fileTasksLoading.value = false
   }
 }
 
@@ -421,7 +431,7 @@ function canRetryFile(fileTask: BackupFileTask): boolean {
   <el-dialog
       v-model="visible"
       title="备份任务详情"
-      width="600px"
+      width="min(600px, 96vw)"
       :close-on-click-modal="false"
   >
     <div v-if="tasks.length === 0" class="empty-tasks">
@@ -657,8 +667,15 @@ function canRetryFile(fileTask: BackupFileTask): boolean {
       <div class="dialog-footer">
         <el-button @click="visible = false">关闭</el-button>
         <el-button
+            v-if="task && (canPause || canResume)"
+            type="danger"
+            :loading="pendingIds?.has(task.id)"
+            @click="emit('cancel', task.id)"
+        >取消任务</el-button>
+        <el-button
             v-if="canPause"
             type="warning"
+            :disabled="!!task && pendingIds?.has(task.id)"
             @click="handlePause"
         >
           <el-icon class="mr-1"><VideoPause /></el-icon>
@@ -667,6 +684,7 @@ function canRetryFile(fileTask: BackupFileTask): boolean {
         <el-button
             v-if="canResume"
             type="success"
+            :disabled="!!task && pendingIds?.has(task.id)"
             @click="handleResume"
         >
           <el-icon class="mr-1"><VideoPlay /></el-icon>
@@ -801,6 +819,11 @@ function canRetryFile(fileTask: BackupFileTask): boolean {
 
 .dialog-footer {
   display: flex;
+  flex-wrap: wrap;
+
+  .el-button {
+    margin-left: 0;
+  }
   justify-content: flex-end;
   gap: 8px;
 }
