@@ -13,6 +13,13 @@ vi.mock('@/utils/responsive', () => ({
 vi.mock('@/api/localFiles', () => ({
   listLocalFiles: vi.fn(),
   deleteLocalFiles: vi.fn(),
+  isLocalDirNotFoundError: vi.fn(() => false),
+}))
+
+// 地址栏同步见 dirUrlSync.test.ts，这里只需占位
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ path: '/local', query: {} }),
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }))
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
@@ -81,6 +88,10 @@ describe('LocalFilesView 移动端多选', () => {
       pageSize: 100,
       hasMore: false,
       permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
     })
   })
 
@@ -121,6 +132,10 @@ describe('LocalFilesView 移动端多选', () => {
       pageSize: 100,
       hasMore: false,
       permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
     })
 
     await cardByName(wrapper, '剧集').trigger('click')
@@ -146,6 +161,10 @@ describe('LocalFilesView 移动端多选', () => {
       pageSize: 100,
       hasMore: false,
       permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
     })
     const wrapper = await mountView()
 
@@ -234,6 +253,10 @@ describe('LocalFilesView 移动端多选', () => {
       pageSize: 100,
       hasMore: false,
       permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
     })
     await cardByName(wrapper, '剧集').trigger('click')
     await flushPromises()
@@ -268,6 +291,10 @@ describe('LocalFilesView 桌面端预览', () => {
       pageSize: 100,
       hasMore: false,
       permissionInfo: null,
+      rootPath: '/downloads',
+      folderCount: 1,
+      fileCount: 2,
+      totalSize: 3072,
     })
   })
 

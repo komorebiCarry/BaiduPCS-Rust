@@ -205,6 +205,15 @@ pub struct ListResponse {
     pub parent_path: Option<String>,
     /// 总条目数
     pub total: usize,
+    /// 文件夹数（整个目录，不受分页影响）
+    #[serde(rename = "folderCount")]
+    pub folder_count: usize,
+    /// 文件数（整个目录，不受分页影响）
+    #[serde(rename = "fileCount")]
+    pub file_count: usize,
+    /// 当前层文件总大小（整个目录，不含子文件夹内容）
+    #[serde(rename = "totalSize")]
+    pub total_size: u64,
     /// 当前页码
     pub page: usize,
     /// 每页数量
