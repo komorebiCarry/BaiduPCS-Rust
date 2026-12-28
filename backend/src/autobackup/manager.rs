@@ -4090,7 +4090,7 @@ impl AutoBackupManager {
             }
         }
 
-        // 清理该配置下未完成的加密映射记录（直接从数据库删除，不依赖内存中的 encrypted_name）
+        // 只清理本次任务未完成的加密映射，不影响同配置下的其他备份任务
         let deleted_snapshots = match self
             .record_manager
             .delete_snapshots_by_encrypted_names(&config_id, &encrypted_names)

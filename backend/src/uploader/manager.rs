@@ -2939,7 +2939,9 @@ impl UploadManager {
                 if let Some((parent, config)) = backup {
                     if task.is_backup
                         && task.encrypt_enabled
-                        && task.backup_task_id.as_deref() == Some(parent)
+                        // 重启恢复的子任务没有 backup_task_id（见 restore_task），不能因此漏清映射；
+                        // task_ids 本就取自该父任务的 pending 集合，为空时可直接信任
+                        && task.backup_task_id.as_deref().is_none_or(|id| id == parent)
                         && task.backup_config_id.as_deref() == Some(config)
                         && !matches!(
                             task.status,
@@ -6181,6 +6183,72 @@ mod tests {
         // 初始状态：所有槽位都可用
         assert!(max_slots > 0, "最大槽位数应该大于0");
         assert_eq!(available_slots, max_slots, "初始状态所有槽位都应该可用");
+    }
+
+    /// 取消备份时收集待清理的加密文件名；`restored` 模拟重启后由 restore_task 恢复的子任务
+    async fn encrypted_names_on_cancel(parent: &str, restored: bool) -> Vec<String> {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"backup content").unwrap();
+        file.flush().unwrap();
+
+        let mut manager = create_test_manager();
+        let id = manager
+            .create_backup_task(
+                file.path().to_path_buf(),
+                "/test/backup.txt".to_string(),
+                "cfg".to_string(),
+                true,
+                Some("parent".to_string()),
+                Some("file".to_string()),
+                None,
+                crate::auth::Uid::new(0),
+            )
+            .await
+            .unwrap();
+        let remote_path = manager.get_task(&id).await.unwrap().remote_path;
+
+        if restored {
+            manager = create_test_manager();
+            manager
+                .restore_task(UploadRecoveryInfo {
+                    task_id: id.clone(),
+                    owner_uid: Some(0),
+                    source_path: file.path().to_path_buf(),
+                    target_path: remote_path.clone(),
+                    file_size: 14,
+                    chunk_size: 4 * 1024 * 1024,
+                    total_chunks: 1,
+                    completed_chunks: bit_set::BitSet::new(),
+                    chunk_md5s: vec![None],
+                    upload_id: None,
+                    created_at: 0,
+                    is_backup: true,
+                    backup_config_id: Some("cfg".to_string()),
+                    encrypt_enabled: true,
+                    encryption_key_version: Some(1),
+                    original_remote_path: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let (success, _, names) = manager
+            .batch_delete_tasks_internal(&[id], Some((parent, "cfg")))
+            .await;
+        assert_eq!(success, 1);
+        for name in &names {
+            assert!(remote_path.ends_with(name.as_str()));
+        }
+        names
+    }
+
+    #[tokio::test]
+    async fn test_cancel_backup_collects_encrypted_names() {
+        assert_eq!(encrypted_names_on_cancel("parent", false).await.len(), 1);
+        // 重启恢复的子任务同样要收集
+        assert_eq!(encrypted_names_on_cancel("parent", true).await.len(), 1);
+        // 明确属于其他备份任务的不收集
+        assert!(encrypted_names_on_cancel("other", false).await.is_empty());
     }
 }
 
