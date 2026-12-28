@@ -4052,9 +4052,13 @@ impl AutoBackupManager {
 
         // 批量删除所有关联的上传任务（避免逐个删除导致的 O(n²) 锁竞争）
         let mut deleted_uploads = 0;
+        let mut encrypted_names = Vec::new();
         if let Some(ref upload_mgr) = upload_manager {
             if !pending_uploads.is_empty() {
-                let (success, failed) = upload_mgr.batch_delete_tasks(&pending_uploads).await;
+                let (success, failed, names) = upload_mgr
+                    .batch_delete_tasks_internal(&pending_uploads, Some((task_id, &config_id)))
+                    .await;
+                encrypted_names = names;
                 deleted_uploads = success;
                 if failed > 0 {
                     tracing::debug!(
@@ -4089,7 +4093,7 @@ impl AutoBackupManager {
         // 清理该配置下未完成的加密映射记录（直接从数据库删除，不依赖内存中的 encrypted_name）
         let deleted_snapshots = match self
             .record_manager
-            .delete_incomplete_snapshots_by_config(&config_id)
+            .delete_snapshots_by_encrypted_names(&config_id, &encrypted_names)
         {
             Ok(count) => {
                 if count > 0 {

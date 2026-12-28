@@ -645,7 +645,11 @@ impl BackupRecordManager {
     /// 批量删除指定加密文件名的快照记录
     ///
     /// 当取消备份任务时调用，清理该任务中已创建但未完成的加密映射记录
-    pub fn delete_snapshots_by_encrypted_names(&self, encrypted_names: &[String]) -> Result<usize> {
+    pub fn delete_snapshots_by_encrypted_names(
+        &self,
+        config_id: &str,
+        encrypted_names: &[String],
+    ) -> Result<usize> {
         if encrypted_names.is_empty() {
             return Ok(0);
         }
@@ -653,22 +657,16 @@ impl BackupRecordManager {
         let conn = self.get_conn()?;
 
         // 构建 IN 子句的占位符
-        let placeholders: Vec<String> = encrypted_names.iter()
-            .map(|_| "?".to_string())
-            .collect();
-        let placeholders_str = placeholders.join(", ");
-
-        let sql = format!(
-            "DELETE FROM encryption_snapshots WHERE encrypted_name IN ({})",
-            placeholders_str
-        );
-
-        let params: Vec<&dyn rusqlite::ToSql> = encrypted_names
-            .iter()
-            .map(|s| s as &dyn rusqlite::ToSql)
-            .collect();
-
-        let deleted = conn.execute(&sql, params.as_slice())?;
+        let mut deleted = 0;
+        for names in encrypted_names.chunks(500) {
+            let placeholders = vec!["?"; names.len()].join(", ");
+            let sql = format!(
+                "DELETE FROM encryption_snapshots WHERE config_id = ? AND is_directory = 0
+                 AND status IN ('pending', 'uploading', 'failed') AND encrypted_name IN ({placeholders})"
+            );
+            let values = std::iter::once(config_id).chain(names.iter().map(String::as_str));
+            deleted += conn.execute(&sql, rusqlite::params_from_iter(values))?;
+        }
 
         if deleted > 0 {
             tracing::info!("已删除 {} 条加密快照记录", deleted);
@@ -955,5 +953,40 @@ impl<T> OptionalExtension<T> for std::result::Result<T, rusqlite::Error> {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(anyhow!("Database error: {}", e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_only_removes_matching_unfinished_snapshots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = BackupRecordManager::new(&dir.path().join("backup.db"))?;
+        let conn = db.get_conn()?;
+        for (config, name, status) in [
+            ("cfg", "a", "pending"),
+            ("cfg", "b", "pending"),
+            ("cfg", "done", "completed"),
+            ("other", "a", "pending"),
+        ] {
+            conn.execute(
+                "INSERT INTO encryption_snapshots (config_id, original_path, original_name,
+                 encrypted_name, status, remote_path, created_at, updated_at)
+                 VALUES (?1, '/', ?2, ?2, ?3, '/' || ?2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                params![config, name, status],
+            )?;
+        }
+
+        db.delete_snapshots_by_encrypted_names("cfg", &["a".into(), "done".into()])?;
+        let mut stmt = conn.prepare(
+            "SELECT config_id || ':' || encrypted_name FROM encryption_snapshots ORDER BY 1",
+        )?;
+        let remaining = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(remaining, ["cfg:b", "cfg:done", "other:a"]);
+        Ok(())
     }
 }

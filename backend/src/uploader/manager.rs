@@ -2875,8 +2875,18 @@ impl UploadManager {
     /// - 仅在所有任务删除完成后调用一次 try_start_waiting_tasks
     /// - 避免重复的锁竞争和不必要的调度尝试
     pub async fn batch_delete_tasks(&self, task_ids: &[String]) -> (usize, usize) {
+        let (success, failed, _) = self.batch_delete_tasks_internal(task_ids, None).await;
+        (success, failed)
+    }
+
+    pub(crate) async fn batch_delete_tasks_internal(
+        &self,
+        task_ids: &[String],
+        backup: Option<(&str, &str)>,
+    ) -> (usize, usize, Vec<String>) {
+        let mut encrypted_names = Vec::new();
         if task_ids.is_empty() {
-            return (0, 0);
+            return (0, 0, encrypted_names);
         }
 
         let id_set: HashSet<&str> = task_ids.iter().map(|s| s.as_str()).collect();
@@ -2892,7 +2902,10 @@ impl UploadManager {
         let mut failed = 0usize;
 
         for task_id in task_ids {
-            if let Err(e) = self.delete_task_internal(task_id).await {
+            if let Err(e) = self
+                .delete_task_internal(task_id, backup, &mut encrypted_names)
+                .await
+            {
                 tracing::debug!("批量删除上传任务失败: task={}, error={}", task_id, e);
                 failed += 1;
             } else {
@@ -2903,11 +2916,16 @@ impl UploadManager {
         // 3. 所有任务删除完成后，仅调用一次 try_start_waiting_tasks
         self.try_start_waiting_tasks().await;
 
-        (success, failed)
+        (success, failed, encrypted_names)
     }
 
     /// 删除单个上传任务的内部实现（不触发 waiting_queue 清理和 try_start_waiting_tasks）
-    async fn delete_task_internal(&self, task_id: &str) -> Result<()> {
+    async fn delete_task_internal(
+        &self,
+        task_id: &str,
+        backup: Option<(&str, &str)>,
+        encrypted_names: &mut Vec<String>,
+    ) -> Result<()> {
         // 获取任务信息并取消
         // 取真实 owner_uid
         // 🔥 先取消并克隆 task Arc，释放 DashMap guard 后再 await 任务锁，避免锁序倒置/死锁。
@@ -2918,6 +2936,24 @@ impl UploadManager {
         let (is_backup, slot_id, was_active, task_owner_uid_raw) =
             if let Some(task_arc) = task_arc_opt {
                 let task = task_arc.lock().await;
+                if let Some((parent, config)) = backup {
+                    if task.is_backup
+                        && task.encrypt_enabled
+                        && task.backup_task_id.as_deref() == Some(parent)
+                        && task.backup_config_id.as_deref() == Some(config)
+                        && !matches!(
+                            task.status,
+                            UploadTaskStatus::Completed | UploadTaskStatus::RapidUploadSuccess
+                        )
+                    {
+                        if let Some(name) = Path::new(&task.remote_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                        {
+                            encrypted_names.push(name.to_owned());
+                        }
+                    }
+                }
                 let active = matches!(
                     task.status,
                     UploadTaskStatus::Pending
@@ -3495,10 +3531,12 @@ impl UploadManager {
             .collect();
         for (task_id, task_arc) in entries {
             let task = task_arc.lock().await;
-            if matches!(
-                task.status,
-                UploadTaskStatus::Completed | UploadTaskStatus::RapidUploadSuccess
-            ) {
+            if !task.is_backup
+                && matches!(
+                    task.status,
+                    UploadTaskStatus::Completed | UploadTaskStatus::RapidUploadSuccess
+                )
+            {
                 to_remove.push(task_id);
             }
         }
@@ -3559,7 +3597,7 @@ impl UploadManager {
             .collect();
         for (task_id, task_arc) in entries {
             let task = task_arc.lock().await;
-            if matches!(task.status, UploadTaskStatus::Failed) {
+            if !task.is_backup && matches!(task.status, UploadTaskStatus::Failed) {
                 to_remove.push(task_id);
             }
         }
@@ -3570,6 +3608,7 @@ impl UploadManager {
             removed += 1;
         }
 
+        removed += self.clear_failed_history(None).await;
         info!("清除了 {} 个失败的上传任务", removed);
         removed
     }
@@ -3837,6 +3876,7 @@ impl UploadManager {
         for (task_id, task_arc) in entries {
             let task = task_arc.lock().await;
             if task.owner_uid == uid
+                && !task.is_backup
                 && matches!(
                     task.status,
                     UploadTaskStatus::Completed | UploadTaskStatus::RapidUploadSuccess
@@ -3900,7 +3940,10 @@ impl UploadManager {
             .collect();
         for (task_id, task_arc) in entries {
             let task = task_arc.lock().await;
-            if task.owner_uid == uid && matches!(task.status, UploadTaskStatus::Failed) {
+            if task.owner_uid == uid
+                && !task.is_backup
+                && matches!(task.status, UploadTaskStatus::Failed)
+            {
                 to_remove.push(task_id);
             }
         }
@@ -3912,12 +3955,27 @@ impl UploadManager {
             removed += 1;
         }
 
+        removed += self.clear_failed_history(Some(uid.raw())).await;
         info!(
             "清除了 {} 个失败的上传任务（owner_uid={}）",
             removed,
             uid.raw()
         );
         removed
+    }
+
+    async fn clear_failed_history(&self, owner_uid: Option<u64>) -> usize {
+        let Some(pm) = self.persistence_manager.lock().await.clone() else {
+            return 0;
+        };
+        let Some(db) = pm.lock().await.history_db().cloned() else {
+            return 0;
+        };
+        db.remove_tasks_by_type_status_owner("upload", "failed", owner_uid)
+            .unwrap_or_else(|e| {
+                warn!("从历史数据库删除失败上传任务失败: {}", e);
+                0
+            })
     }
 
     /// 删除指定账号下所有上传任务
