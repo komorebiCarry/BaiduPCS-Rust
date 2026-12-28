@@ -1,8 +1,8 @@
 import { computed, onUnmounted, ref, watch, type Ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  cancelBackupTask, getBackupTask, listBackupConfigs, listBackupTasks, pauseBackupTask, resumeBackupTask,
-  type BackupConfig, type BackupTask,
+  cancelBackupTask, listActiveBackupTasks, listBackupConfigs, pauseBackupTask, resumeBackupTask,
+  type BackupTask,
 } from '@/api/autobackup'
 import type { BackupEvent, BackupEventProgress } from '@/types/events'
 import { createAdaptivePoller } from '@/utils/backendHealth'
@@ -39,34 +39,25 @@ export function useBackupUploads(ownerFilter: Ref<number | null>, connected: Ref
   const finished = new Set<string>()
   let refreshQueued = false
   let revision = 0
-  let initialized = false
   let refreshing = false
   let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
 
-  async function loadConfig(config: BackupConfig, full: boolean, request: number) {
-    const tasks = new Map<string, BackupTask>()
-    for (let page = 1; ; page++) {
-      const result = await listBackupTasks(config.id, page, 50)
-      if (request !== revision) return []
-      for (const task of result.tasks) tasks.set(task.id, task)
-      if (!full || !result.tasks.length || !result.total || page * (result.page_size || 50) >= result.total) break
-    }
-    if (!full) {
-      for (const row of rows.value) {
-        if (row.config_id !== config.id || tasks.has(row.id)) continue
-        tasks.set(row.id, await getBackupTask(row.id))
-        if (request !== revision) return []
-      }
-    }
-    return Array.from(tasks.values())
-      .filter(task => task.config_id === config.id && isUnfinished(task))
-      .map(task => ({ ...task, configName: config.name, owner_uid: task.owner_uid ?? config.owner_uid }))
+  async function loadRows(): Promise<BackupUpload[]> {
+    const [configs, tasks] = await Promise.all([listBackupConfigs(), listActiveBackupTasks()])
+    const uploadConfigs = new Map(configs.filter(c => c.direction === 'upload').map(c => [c.id, c]))
+    return tasks.flatMap(task => {
+      const config = uploadConfigs.get(task.config_id)
+      return config && isUnfinished(task)
+        ? [{ ...task, configName: config.name, owner_uid: task.owner_uid ?? config.owner_uid }]
+        : []
+    })
   }
 
-  async function refresh(full = true) {
+  /** immediate=false 用于事件和轮询：已有刷新在进行时排队，不打断它 */
+  async function refresh(immediate = true) {
     if (disposed) return
-    if (refreshing && !full) {
+    if (refreshing && !immediate) {
       refreshQueued = true
       return
     }
@@ -78,18 +69,14 @@ export function useBackupUploads(ownerFilter: Ref<number | null>, connected: Ref
     refreshing = true
     progress.clear()
     try {
-      const configs = await listBackupConfigs()
+      const loaded = await loadRows()
       if (request !== revision) return
-      const groups = await Promise.all(configs.filter(c => c.direction === 'upload')
-        .map(c => loadConfig(c, full || !initialized, request)))
-      if (request !== revision) return
-      const next = groups.flat().filter(row => !finished.has(row.id))
+      const next = loaded.filter(row => !finished.has(row.id))
       for (const row of next) {
         const event = progress.get(row.id)
         if (event) applyProgress(row, event)
       }
       rows.value = next.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-      initialized = true
       failed.value = false
     } catch {
       if (request === revision) failed.value = true
@@ -163,7 +150,6 @@ export function useBackupUploads(ownerFilter: Ref<number | null>, connected: Ref
   function reset() {
     rows.value = []
     loading.value = true
-    initialized = false
     refresh()
   }
 

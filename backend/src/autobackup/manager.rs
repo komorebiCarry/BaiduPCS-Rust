@@ -3743,6 +3743,37 @@ impl AutoBackupManager {
 
         (result, total)
     }
+
+    /// 获取所有未结束的任务（跨配置）
+    ///
+    /// 未结束的任务都在内存中（重启时由 restore_incomplete_tasks 载入），
+    /// 暂停 / 恢复 / 取消也只认内存中的任务，因此无需查询历史库。
+    pub fn list_active_tasks(&self) -> Vec<BackupTask> {
+        let mut result: Vec<BackupTask> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    BackupTaskStatus::Queued
+                        | BackupTaskStatus::Preparing
+                        | BackupTaskStatus::Transferring
+                        | BackupTaskStatus::Paused
+                )
+            })
+            .map(|t| Self::lightweight_clone_task(&t))
+            .collect();
+
+        // owner_uid 不持久化，重启恢复的任务从所属 config 补齐
+        for task in &mut result {
+            if task.owner_uid.is_none() {
+                task.owner_uid = self.configs.get(&task.config_id).and_then(|c| c.owner_uid);
+            }
+        }
+
+        result
+    }
+
     /// 轻量拷贝 BackupTask，跳过 pending_files 等大字段（用于 API 响应）
     fn lightweight_clone_task(task: &BackupTask) -> BackupTask {
         BackupTask {
@@ -11992,6 +12023,39 @@ mod update_config_tests {
             transfer_task_map: Default::default(),
             owner_uid: None,
         }
+    }
+
+    /// 只返回未结束的任务，不带大字段，并从配置补齐 owner_uid
+    #[tokio::test]
+    async fn test_list_active_tasks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = test_manager(dir.path()).await;
+        manager
+            .configs
+            .insert("c1".into(), test_config("c1", BackupDirection::Upload));
+        for (id, status) in [
+            ("queued", BackupTaskStatus::Queued),
+            ("preparing", BackupTaskStatus::Preparing),
+            ("transferring", BackupTaskStatus::Transferring),
+            ("paused", BackupTaskStatus::Paused),
+            ("completed", BackupTaskStatus::Completed),
+            ("partial", BackupTaskStatus::PartiallyCompleted),
+            ("cancelled", BackupTaskStatus::Cancelled),
+            ("failed", BackupTaskStatus::Failed),
+        ] {
+            let mut task = task_with_status("c1", status);
+            task.id = id.into();
+            task.pending_upload_task_ids.insert("upload".into());
+            manager.tasks.insert(id.into(), task);
+        }
+
+        let mut active = manager.list_active_tasks();
+        active.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids: Vec<_> = active.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["paused", "preparing", "queued", "transferring"]);
+        assert!(active
+            .iter()
+            .all(|t| t.owner_uid == Some(1) && t.pending_upload_task_ids.is_empty()));
     }
 
     /// 在独立线程里跑 update_config：DashMap 自锁会同步阻塞线程本身，

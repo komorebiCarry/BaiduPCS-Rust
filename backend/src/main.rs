@@ -576,6 +576,10 @@ async fn main() -> anyhow::Result<()> {
             get(handlers::autobackup::list_backup_tasks),
         )
         .route(
+            "/autobackup/tasks/active",
+            get(handlers::autobackup::list_active_backup_tasks),
+        )
+        .route(
             "/autobackup/tasks/:id",
             get(handlers::autobackup::get_backup_task),
         )

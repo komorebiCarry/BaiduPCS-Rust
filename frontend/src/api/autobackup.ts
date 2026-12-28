@@ -311,6 +311,15 @@ export async function getBackupTask(taskId: string): Promise<BackupTask> {
   throw new Error(response.data.error || '获取任务失败')
 }
 
+/** 获取所有未结束的备份任务（跨配置，不含历史） */
+export async function listActiveBackupTasks(): Promise<BackupTask[]> {
+  const response = await rawApiClient.get<ApiResponse<BackupTask[]>>('/autobackup/tasks/active')
+  if (response.data.success && response.data.data) {
+    return response.data.data
+  }
+  throw new Error(response.data.error || '获取进行中的备份任务失败')
+}
+
 /** 任务列表分页响应 */
 export interface BackupTasksResponse {
   tasks: BackupTask[]
