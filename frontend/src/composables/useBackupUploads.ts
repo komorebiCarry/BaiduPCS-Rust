@@ -149,6 +149,7 @@ export function useBackupUploads(ownerFilter: Ref<number | null>, connected: Ref
 
   function reset() {
     rows.value = []
+    failed.value = false
     loading.value = true
     refresh()
   }

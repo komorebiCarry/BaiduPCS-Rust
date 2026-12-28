@@ -68,3 +68,23 @@ it('一次请求取回未结束的任务，只展示上传配置的备份', asyn
     wrapper.unmount()
   }
 })
+
+it('加载失败后切换账号，立即清除失败状态', async () => {
+  listActiveBackupTasks.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce([])
+  let uploads!: ReturnType<typeof useBackupUploads>
+  const wrapper = mount({
+    setup() {
+      uploads = useBackupUploads(ref(null), ref(true))
+      return () => null
+    },
+  })
+  try {
+    await uploads.refresh()
+    expect(uploads.failed.value).toBe(true)
+    uploads.reset()
+    expect(uploads.failed.value).toBe(false)
+    expect(uploads.loading.value).toBe(true)
+  } finally {
+    wrapper.unmount()
+  }
+})

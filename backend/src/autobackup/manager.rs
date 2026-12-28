@@ -4085,6 +4085,20 @@ impl AutoBackupManager {
         let mut deleted_uploads = 0;
         let mut encrypted_names = Vec::new();
         if let Some(ref upload_mgr) = upload_manager {
+            // 已失败的文件不在待完成集合里，其上传任务和加密映射要一并清理
+            let mut upload_ids: std::collections::HashSet<String> =
+                pending_uploads.into_iter().collect();
+            upload_ids.extend(upload_mgr.unfinished_task_ids_of_backup(task_id).await);
+            match self.persistence_manager.load_unfinished_upload_ids(task_id) {
+                Ok(ids) => upload_ids.extend(
+                    ids.into_iter()
+                        .filter(|id| upload_mgr.has_task_in_memory(id)),
+                ),
+                Err(e) => {
+                    tracing::warn!("查询已失败的上传子任务失败: task={}, error={}", task_id, e)
+                }
+            }
+            let pending_uploads: Vec<String> = upload_ids.into_iter().collect();
             if !pending_uploads.is_empty() {
                 let (success, failed, names) = upload_mgr
                     .batch_delete_tasks_internal(&pending_uploads, Some((task_id, &config_id)))
@@ -12056,6 +12070,111 @@ mod update_config_tests {
         assert!(active
             .iter()
             .all(|t| t.owner_uid == Some(1) && t.pending_upload_task_ids.is_empty()));
+    }
+
+    /// 取消备份要清掉名下全部未成功的上传：待完成的、本次运行中失败的、重启前失败的；
+    /// 同配置下其他备份任务的上传和加密映射不受影响
+    #[tokio::test]
+    async fn test_cancel_task_cleans_failed_uploads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = test_manager(dir.path()).await;
+        manager
+            .configs
+            .insert("c1".into(), test_config("c1", BackupDirection::Upload));
+
+        let user = crate::auth::UserAuth::new(1, "u".into(), "bduss".into());
+        let upload_mgr = Arc::new(UploadManager::new_for_account(
+            crate::netdisk::NetdiskClient::new(user.clone()).unwrap(),
+            &user,
+            &crate::AppConfig::default().upload,
+            crate::downloader::budget_scheduler::BudgetScheduler::new(
+                crate::downloader::budget_scheduler::BudgetSchedulerConfig::default(),
+            ),
+            dir.path(),
+        ));
+        upload_mgr
+            .set_backup_record_manager(manager.record_manager.clone())
+            .await;
+        manager.set_upload_manager(upload_mgr.clone());
+
+        let mut task = task_with_status("c1", BackupTaskStatus::Paused);
+        task.id = "parent".into();
+        manager.persistence_manager.save_task(&task).unwrap();
+
+        // (名称, 上传子任务记录的父任务；重启恢复的为 None)
+        let mut uploads = std::collections::HashMap::new();
+        for (name, parent) in [
+            ("pending", Some("parent")),
+            ("failed", Some("parent")),
+            ("failed-before-restart", None),
+            ("other", Some("other-parent")),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"data").unwrap();
+            let id = upload_mgr
+                .create_backup_task(
+                    path,
+                    format!("/remote/c1/{name}"),
+                    "c1".into(),
+                    true,
+                    parent.map(Into::into),
+                    None,
+                    None,
+                    crate::auth::Uid::new(1),
+                )
+                .await
+                .unwrap();
+            let remote = upload_mgr.get_task(&id).await.unwrap().remote_path;
+            let encrypted_name = remote.rsplit('/').next().unwrap().to_string();
+            uploads.insert(name, (id, encrypted_name));
+        }
+        task.pending_upload_task_ids
+            .insert(uploads["pending"].0.clone());
+        manager.tasks.insert("parent".into(), task);
+
+        let now = Utc::now();
+        let failed_file = BackupFileTask {
+            id: "file".into(),
+            parent_task_id: "parent".into(),
+            local_path: dir.path().join("failed-before-restart"),
+            remote_path: "/remote/c1/failed-before-restart".into(),
+            file_size: 4,
+            head_md5: None,
+            fs_id: None,
+            status: BackupFileStatus::Failed,
+            sub_phase: None,
+            skip_reason: None,
+            encrypted: true,
+            encrypted_name: None,
+            temp_encrypted_path: None,
+            transferred_bytes: 0,
+            decrypt_progress: None,
+            error_message: None,
+            retry_count: 0,
+            related_task_id: Some(uploads["failed-before-restart"].0.clone()),
+            backup_operation_type: Some(BackupOperationType::Upload),
+            sync_remote_mtime: None,
+            sync_remote_size: None,
+            sync_remote_fs_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        manager
+            .persistence_manager
+            .save_file_task(&failed_file, "c1")
+            .unwrap();
+
+        manager.cancel_task("parent").await.unwrap();
+
+        for (name, (id, encrypted_name)) in &uploads {
+            let kept = *name == "other";
+            assert_eq!(upload_mgr.has_task_in_memory(id), kept, "上传任务: {name}");
+            let snapshot = manager
+                .record_manager
+                .find_snapshot_by_encrypted_name(encrypted_name)
+                .unwrap();
+            assert_eq!(snapshot.is_some(), kept, "加密映射: {name}");
+        }
     }
 
     /// 在独立线程里跑 update_config：DashMap 自锁会同步阻塞线程本身，

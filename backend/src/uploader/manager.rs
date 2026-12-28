@@ -2868,6 +2868,31 @@ impl UploadManager {
         Ok(())
     }
 
+    /// 指定备份任务名下所有未成功的上传子任务 ID（含已失败的）
+    ///
+    /// 重启恢复的子任务没有 backup_task_id，不在此列，需由调用方从备份库补齐。
+    pub(crate) async fn unfinished_task_ids_of_backup(&self, backup_task_id: &str) -> Vec<String> {
+        // 先收集快照再释放 DashMap 迭代 guard，避免跨 await 持 shard 锁
+        let entries: Vec<_> = self
+            .tasks
+            .iter()
+            .map(|e| (e.key().clone(), e.task.clone()))
+            .collect();
+        let mut ids = Vec::new();
+        for (id, task) in entries {
+            let task = task.lock().await;
+            if task.backup_task_id.as_deref() == Some(backup_task_id)
+                && !matches!(
+                    task.status,
+                    UploadTaskStatus::Completed | UploadTaskStatus::RapidUploadSuccess
+                )
+            {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// 批量删除上传任务（用于自动备份取消等场景）
     ///
     /// 与逐个调用 delete_task 相比，此方法：

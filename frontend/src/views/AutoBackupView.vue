@@ -405,15 +405,6 @@ function getFileStatusColor(status: string): string {
   }
 }
 
-async function handleCancelTask(taskId: string, configId: string) {
-  try {
-    await cancelBackupTask(taskId)
-    await loadActiveTaskForConfig(configId)
-  } catch (e: any) {
-    error.value = e.message || '取消任务失败'
-  }
-}
-
 async function handlePauseTask(taskId: string, configId: string) {
   try {
     await pauseBackupTask(taskId)
@@ -486,23 +477,39 @@ async function handleTaskDetailResume(taskId: string) {
 
 const cancellingIds = ref(new Set<string>())
 
-async function handleTaskDetailCancel(taskId: string) {
-  const task = selectedTasks.value.find(t => t.id === taskId)
-  if (!task || !isUnfinished(task) || cancellingIds.value.has(taskId)) return
-  cancellingIds.value.add(taskId)
+// 取消备份（主卡片与详情弹窗共用）；stillActive 在确认后复查，避免取消已结束或已切走的任务
+async function cancelWithConfirm(task: BackupTask, configName: string, stillActive: () => boolean) {
+  if (!isUnfinished(task) || cancellingIds.value.has(task.id)) return
+  cancellingIds.value.add(task.id)
   try {
-    if (!await confirmBackupCancel(task, selectedConfigName.value)) return
-    if (!showTaskDetail.value || !selectedTasks.value.some(t => t.id === taskId && isUnfinished(t))) return
-    await cancelBackupTask(taskId)
-    const current = selectedTasks.value.find(t => t.id === taskId)
+    if (!await confirmBackupCancel(task, configName)) return
+    if (!stillActive()) return
+    await cancelBackupTask(task.id)
+    const current = selectedTasks.value.find(t => t.id === task.id)
     if (current) current.status = 'cancelled'
     ElMessage.success('已取消本次备份')
     await Promise.all([loadActiveTaskForConfig(task.config_id), refreshSelectedTasks(task.config_id)])
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : '取消任务失败')
   } finally {
-    cancellingIds.value.delete(taskId)
+    cancellingIds.value.delete(task.id)
   }
+}
+
+function handleCancelTask(config: BackupConfig) {
+  const task = activeTaskByConfig.value.get(config.id)
+  if (!task) return
+  return cancelWithConfirm(task, config.name, () => {
+    const current = activeTaskByConfig.value.get(config.id)
+    return current?.id === task.id && isUnfinished(current)
+  })
+}
+
+function handleTaskDetailCancel(taskId: string) {
+  const task = selectedTasks.value.find(t => t.id === taskId)
+  if (!task) return
+  return cancelWithConfirm(task, selectedConfigName.value, () =>
+    showTaskDetail.value && selectedTasks.value.some(t => t.id === taskId && isUnfinished(t)))
 }
 
 // 刷新选中的任务列表
@@ -1194,6 +1201,7 @@ watch(hasActiveTask, () => {
                   <el-button
                       v-if="['queued', 'preparing', 'transferring'].includes(activeTaskByConfig.get(config.id)!.status)"
                       size="small"
+                      :disabled="cancellingIds.has(activeTaskByConfig.get(config.id)!.id)"
                       @click="handlePauseTask(activeTaskByConfig.get(config.id)!.id, config.id)"
                   >
                     <el-icon><VideoPause /></el-icon>
@@ -1202,6 +1210,7 @@ watch(hasActiveTask, () => {
                       v-if="activeTaskByConfig.get(config.id)!.status === 'paused'"
                       size="small"
                       type="primary"
+                      :disabled="cancellingIds.has(activeTaskByConfig.get(config.id)!.id)"
                       @click="handleResumeTask(activeTaskByConfig.get(config.id)!.id, config.id)"
                   >
                     <el-icon><VideoPlay /></el-icon>
@@ -1210,7 +1219,8 @@ watch(hasActiveTask, () => {
                       v-if="['queued', 'preparing', 'transferring', 'paused'].includes(activeTaskByConfig.get(config.id)!.status)"
                       size="small"
                       type="danger"
-                      @click="handleCancelTask(activeTaskByConfig.get(config.id)!.id, config.id)"
+                      :disabled="cancellingIds.has(activeTaskByConfig.get(config.id)!.id)"
+                      @click="handleCancelTask(config)"
                   >
                     <el-icon><Delete /></el-icon>
                   </el-button>
