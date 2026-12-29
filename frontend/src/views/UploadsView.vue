@@ -14,7 +14,7 @@
       <div class="header-left">
         <h2 v-if="!isMobile">上传管理</h2>
         <el-tag :type="activeCountType" size="large">
-          {{ activeCount }} 个任务进行中
+          普通上传进行中 {{ activeCount }}
         </el-tag>
         <!-- 多账号过滤器 -->
         <AccountFilter
@@ -26,20 +26,21 @@
         />
       </div>
       <div class="header-right">
-        <el-button @click="refreshTasks" :circle="isMobile" aria-label="刷新" :title="isMobile ? '刷新' : undefined">
+        <el-button @click="refreshAll" :circle="isMobile" aria-label="刷新" :title="isMobile ? '刷新' : undefined">
           <el-icon><Refresh /></el-icon>
           <span v-if="!isMobile">刷新</span>
         </el-button>
         <el-dropdown @command="handleBatchCommand" trigger="click">
-          <el-button v-if="isMobile" circle aria-label="批量操作" title="批量操作">
+          <el-button v-if="isMobile" circle aria-label="普通上传批量操作" title="普通上传批量操作">
             <el-icon><MoreFilled /></el-icon>
           </el-button>
           <el-button v-else>
-            批量操作
+            普通上传批量操作
             <el-icon class="el-icon--right"><ArrowDown /></el-icon>
           </el-button>
           <template #dropdown>
             <el-dropdown-menu>
+              <el-dropdown-item disabled>仅限普通上传</el-dropdown-item>
               <el-dropdown-item command="pause" :disabled="activeCount === 0">
                 <el-icon><VideoPause /></el-icon>
                 全部暂停 ({{ activeCount }})
@@ -64,7 +65,7 @@
 
     <!-- 上传任务列表 -->
     <div class="task-container">
-      <el-empty v-if="!loading && displayedItems.length === 0" :description="ownerFilter === null ? '暂无上传任务' : '当前过滤条件下暂无上传任务'">
+      <el-empty v-if="!loading && !backupsLoading && !backupsFailed && !visibleBackups.length && displayedItems.length === 0" :description="ownerFilter === null ? '暂无上传任务' : '当前过滤条件下暂无上传任务'">
         <template #image>
           <el-icon :size="80" color="#909399"><Upload /></el-icon>
         </template>
@@ -77,6 +78,11 @@
       </el-empty>
 
       <div v-else class="task-list">
+        <el-alert v-if="backupsFailed" type="warning" :closable="false">
+          自动备份加载失败 <el-button link type="primary" @click="backups.refresh()">重试</el-button>
+        </el-alert>
+        <span v-else-if="backupsLoading">正在加载自动备份…</span>
+        <BackupUploadList :tasks="visibleBackups" :pending="pendingBackups" @action="backups.act" />
         <el-card
             v-for="item in displayedItems"
             :key="item.id"
@@ -272,6 +278,8 @@ import type { UploadEvent } from '@/types/events'
 import { useAuthStore } from '@/stores/auth'
 import AccountFilter from '@/components/AccountFilter.vue'
 import AccountBadge from '@/components/AccountBadge.vue'
+import BackupUploadList from '@/components/BackupUploadList.vue'
+import { useBackupUploads } from '@/composables/useBackupUploads'
 
 // 响应式检测
 const isMobile = useIsMobile()
@@ -295,7 +303,7 @@ const displayedItems = computed(() => {
 
 const ownerFilterCounts = computed(() => {
   const map: Record<number, number> = {}
-  for (const item of uploadItems.value) {
+  for (const item of [...uploadItems.value, ...backups.rows.value]) {
     const uid = typeof item.owner_uid === 'number' ? item.owner_uid : null
     if (uid !== null) map[uid] = (map[uid] || 0) + 1
   }
@@ -309,6 +317,14 @@ let unsubscribeUpload: (() => void) | null = null
 let unsubscribeConnectionState: (() => void) | null = null
 // 🔥 WebSocket 连接状态
 const wsConnected = ref(false)
+const backups = useBackupUploads(ownerFilter, wsConnected)
+const { visible: visibleBackups, loading: backupsLoading, failed: backupsFailed, pending: pendingBackups } = backups
+let unsubscribeBackup: (() => void) | null = null
+
+function refreshAll() {
+  refreshTasks()
+  backups.refresh()
+}
 // 🔥 是否已成功加载过一次任务列表，用于初始加载失败时保持重试
 let initialLoadDone = false
 
@@ -715,7 +731,8 @@ function setupWebSocketSubscriptions() {
   const wsClient = getWebSocketClient()
 
   // 🔥 订阅服务端上传事件
-  wsClient.subscribe(['upload:*'])
+  wsClient.subscribe(['upload:*', 'backup:*'])
+  unsubscribeBackup = wsClient.onBackupEvent(backups.handleEvent)
 
   unsubscribeUpload = wsClient.onUploadEvent(handleUploadEvent)
 
@@ -730,7 +747,7 @@ function setupWebSocketSubscriptions() {
 
     // 🔥 WebSocket 重新连接成功时，刷新一次获取最新数据
     if (!wasConnected && wsConnected.value) {
-      refreshTasks()
+      refreshAll()
     }
   })
 
@@ -743,7 +760,8 @@ function cleanupWebSocketSubscriptions() {
   const wsClient = getWebSocketClient()
 
   // 🔥 取消服务端订阅
-  wsClient.unsubscribe(['upload:*'])
+  wsClient.unsubscribe(['upload:*', 'backup:*'])
+  unsubscribeBackup?.()
 
   if (unsubscribeUpload) {
     unsubscribeUpload()
@@ -758,13 +776,14 @@ function cleanupWebSocketSubscriptions() {
 
 // 多账号切换处理器
 function handleActiveChanged() {
+  backups.reset()
   refreshTasks()
 }
 
 // 组件挂载时加载任务列表
 onMounted(() => {
-  refreshTasks()
   setupWebSocketSubscriptions()
+  if (!wsConnected.value) refreshAll()
   window.addEventListener('multi-account:active-changed', handleActiveChanged)
 })
 

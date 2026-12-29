@@ -24,7 +24,7 @@ vi.mock('@/stores/auth', () => ({
 
 // 路由：默认无定位 query；定位用例临时写入
 const routeState = vi.hoisted(() => ({ path: '/files', query: {} as Record<string, string> }))
-const routerMock = vi.hoisted(() => ({ replace: vi.fn() }))
+const routerMock = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }))
 
 vi.mock('vue-router', () => ({
   useRoute: () => routeState,
@@ -875,7 +875,7 @@ describe('FilesView 目录记忆与定位', () => {
     wrapper.unmount()
   })
 
-  it('定位请求：打开目标目录，翻页找到文件后高亮，并清掉 query', async () => {
+  it('定位请求：打开目标目录，翻页找到文件后高亮，并从地址栏去掉 highlight', async () => {
     const { getFileList } = await import('@/api/file')
     vi.mocked(getFileList)
         .mockResolvedValueOnce({ list: [file('/up/a.txt')], has_more: true, page: 1 } as any)
@@ -888,7 +888,7 @@ describe('FilesView 目录记忆与定位', () => {
 
     expect(await requestedDirs()).toEqual(['/up', '/up'])
     expect(vi.mocked(getFileList).mock.calls.map((c) => c[1])).toEqual([1, 2])
-    expect(routerMock.replace).toHaveBeenCalledWith({ path: '/files' })
+    expect(routerMock.replace).toHaveBeenCalledWith({ path: '/files', query: { path: '/up' } })
     // @ts-expect-error setup 内部状态
     expect(wrapper.vm.locatedPath).toBe('/up/b.txt')
 

@@ -21,7 +21,7 @@ vi.mock('@/stores/auth', () => ({
 }))
 
 const routeState = vi.hoisted(() => ({ path: '/files', query: {} as Record<string, string> }))
-const routerMock = vi.hoisted(() => ({ replace: vi.fn() }))
+const routerMock = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }))
 
 vi.mock('vue-router', () => ({
   useRoute: () => routeState,

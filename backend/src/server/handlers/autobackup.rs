@@ -218,6 +218,14 @@ pub async fn get_backup_task(
     }
 }
 
+/// 获取所有未结束的备份任务（跨配置，不查历史）
+pub async fn list_active_backup_tasks(
+    State(state): State<AppState>,
+) -> ApiResult<Json<ApiResponse<Vec<BackupTask>>>> {
+    let manager = get_manager(&state).await?;
+    Ok(Json(ApiResponse::success(manager.list_active_tasks())))
+}
+
 /// 获取配置的任务列表（支持分页）
 pub async fn list_backup_tasks(
     State(state): State<AppState>,

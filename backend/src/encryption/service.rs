@@ -40,6 +40,21 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> 
     Ok(filled)
 }
 
+/// 每次读取前检查取消标志的 reader，用于中断耗时的分块加密
+struct CancellableReader<R, C> {
+    inner: R,
+    is_cancelled: C,
+}
+
+impl<R: Read, C: Fn() -> bool> Read for CancellableReader<R, C> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if (self.is_cancelled)() {
+            return Err(std::io::Error::other("Encryption cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// [`read_full`] 的异步版本
 async fn read_full_async<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
@@ -380,6 +395,27 @@ impl EncryptionService {
         F: Fn(u64, u64),
     {
         self.encrypt_file_chunked_with_progress(input_path, output_path, progress_callback)
+    }
+
+    /// 可取消的 [`Self::encrypt_file_with_progress`]，取消后返回错误并删除半成品
+    pub fn encrypt_file_with_progress_cancellable<F, C>(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        progress_callback: F,
+        is_cancelled: C,
+    ) -> Result<EncryptionMetadata>
+    where
+        F: Fn(u64, u64),
+        C: Fn() -> bool,
+    {
+        let inner = std::fs::File::open(input_path)?;
+        let file_size = inner.metadata()?.len();
+        let reader = CancellableReader {
+            inner,
+            is_cancelled,
+        };
+        self.encrypt_reader_chunked(reader, file_size, output_path, progress_callback)
     }
 
     /// 分块加密文件（带进度回调）
@@ -1602,6 +1638,27 @@ mod tests {
     }
 
     // ==================== 进度回调测试 ====================
+
+    /// 取消后加密中断，不留半成品
+    #[test]
+    fn test_encrypt_file_cancellable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let input = dir.path().join("in");
+        let output = dir.path().join("out");
+        std::fs::write(&input, b"data").unwrap();
+        let service = EncryptionService::new(
+            EncryptionService::generate_master_key(),
+            EncryptionAlgorithm::Aes256Gcm,
+        );
+
+        let encrypt = |cancelled: bool| {
+            service.encrypt_file_with_progress_cancellable(&input, &output, |_, _| {}, || cancelled)
+        };
+        assert!(encrypt(true).is_err());
+        assert!(!output.exists());
+        assert!(encrypt(false).is_ok());
+        assert!(output.exists());
+    }
 
     #[test]
     fn test_encrypt_file_with_progress() {
