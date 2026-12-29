@@ -380,6 +380,16 @@ impl AutoBackupManager {
             let task_id = task.id.clone();
             let old_status = task.status;
 
+            // 旧版本结束零文件任务时没有存库，状态停在传输中：实际已结束，不再恢复执行
+            if old_status == BackupTaskStatus::Transferring && task.total_count == 0 {
+                task.status = BackupTaskStatus::Completed;
+                task.completed_at = Some(task.started_at.unwrap_or(task.created_at));
+                if let Err(e) = self.persistence_manager.save_task(&task) {
+                    tracing::warn!("修正零文件任务状态失败: task={}, error={}", task_id, e);
+                }
+                continue;
+            }
+
             // 服务重启后，正在执行的任务需要重置为待执行状态
             // 因为执行上下文（如文件句柄、网络连接）已经丢失
             match task.status {
@@ -1362,11 +1372,7 @@ impl AutoBackupManager {
                     task_id_clone,
                     e
                 );
-                if let Some(mut task) = self.tasks.get_mut(&task_id_clone) {
-                    task.status = BackupTaskStatus::Failed;
-                    task.error_message = Some(format!("{}", e));
-                    task.completed_at = Some(Utc::now());
-                }
+                self.settle_task(&task_id_clone, Some(e.to_string()));
             }
             return Ok(task_id);
         }
@@ -1517,6 +1523,9 @@ impl AutoBackupManager {
             let self_client_pool = self.client_pool.clone();
 
             // 在后台任务中执行备份，根据配置方向选择上传或下载
+            let settle_tasks = self.tasks.clone();
+            let settle_persistence = self.persistence_manager.clone();
+            let settle_ws = self.ws_manager.clone();
             tokio::spawn(async move {
                 let result = match config_clone.direction {
                     BackupDirection::Upload => {
@@ -1559,6 +1568,13 @@ impl AutoBackupManager {
 
                 if let Err(e) = result {
                     tracing::error!("备份任务执行失败: task={}, error={}", task_id_clone, e);
+                    Self::settle_task_static(
+                        &settle_tasks,
+                        &settle_persistence,
+                        &settle_ws,
+                        &task_id_clone,
+                        Some(e.to_string()),
+                    );
                 }
             });
         }
@@ -1660,11 +1676,6 @@ impl AutoBackupManager {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::error!("创建分批扫描器失败: task={}, error={}", task_id, e);
-                    if let Some(mut task) = tasks.get_mut(&task_id) {
-                        task.status = BackupTaskStatus::Failed;
-                        task.error_message = Some(format!("扫描目录失败: {}", e));
-                        task.completed_at = Some(Utc::now());
-                    }
                     return Err(anyhow!("扫描目录失败: {}", e));
                 }
             };
@@ -1899,21 +1910,7 @@ impl AutoBackupManager {
         // 如果没有文件需要备份，直接完成
         if file_tasks.is_empty() {
             tracing::info!("备份任务无文件需要备份: task={}", task_id);
-            if let Some(mut task) = tasks.get_mut(&task_id) {
-                task.status = BackupTaskStatus::Completed;
-                task.completed_at = Some(Utc::now());
-            }
-            Self::publish_status_changed_static(
-                &ws_manager,
-                &task_id,
-                "preparing",
-                "completed",
-                config.owner_uid,
-            );
-            // 发送任务完成事件
-            if let Some(task) = tasks.get(&task_id) {
-                Self::publish_task_completed_static(&ws_manager, &task);
-            }
+            Self::settle_task_static(&tasks, &persistence_manager, &ws_manager, &task_id, None);
             return Ok(());
         }
 
@@ -1937,11 +1934,6 @@ impl AutoBackupManager {
             Some(mgr) => mgr,
             None => {
                 tracing::error!("上传管理器未设置: task={}", task_id);
-                if let Some(mut task) = tasks.get_mut(&task_id) {
-                    task.status = BackupTaskStatus::Failed;
-                    task.error_message = Some("上传管理器未设置".to_string());
-                    task.completed_at = Some(Utc::now());
-                }
                 return Err(anyhow!("上传管理器未设置"));
             }
         };
@@ -2326,11 +2318,6 @@ impl AutoBackupManager {
             Some(mgr) => mgr,
             None => {
                 tracing::error!("下载管理器未设置: task={}", task_id);
-                if let Some(mut task) = tasks.get_mut(&task_id) {
-                    task.status = BackupTaskStatus::Failed;
-                    task.error_message = Some("下载管理器未设置".to_string());
-                    task.completed_at = Some(Utc::now());
-                }
                 return Err(anyhow!("下载管理器未设置"));
             }
         };
@@ -2819,11 +2806,6 @@ impl AutoBackupManager {
                     "下载备份任务无法解析目标账号 client: task={}, config={}, owner_uid={:?}, error={}",
                     task_id, config.id, config.owner_uid, e
                 );
-                if let Some(mut task) = tasks.get_mut(&task_id) {
-                    task.status = BackupTaskStatus::Failed;
-                    task.error_message = Some(format!("无法解析目标账号客户端: {}", e));
-                    task.completed_at = Some(Utc::now());
-                }
                 return Err(anyhow!("无法解析目标账号客户端: {}", e));
             }
         };
@@ -3104,21 +3086,7 @@ impl AutoBackupManager {
         // 如果没有文件需要下载，直接完成
         if file_count == 0 {
             tracing::info!("下载备份任务无文件需要下载: task={}", task_id);
-            if let Some(mut task) = tasks.get_mut(&task_id) {
-                task.status = BackupTaskStatus::Completed;
-                task.completed_at = Some(Utc::now());
-            }
-            Self::publish_status_changed_static(
-                &ws_manager,
-                &task_id,
-                "preparing",
-                "completed",
-                config.owner_uid,
-            );
-            // 发送任务完成事件
-            if let Some(task) = tasks.get(&task_id) {
-                Self::publish_task_completed_static(&ws_manager, &task);
-            }
+            Self::settle_task_static(&tasks, &persistence_manager, &ws_manager, &task_id, None);
             return Ok(());
         }
 
@@ -6062,14 +6030,7 @@ impl AutoBackupManager {
 
                     if pending_files.is_empty() {
                         tracing::info!("Sync 恢复：所有文件已完成，标记任务完成: task={}", task_id);
-                        if let Some(mut task) = self.tasks.get_mut(&task_id) {
-                            task.status = BackupTaskStatus::Completed;
-                            task.sub_phase = None;
-                            task.completed_at = Some(Utc::now());
-                        }
-                        if let Some(task) = self.tasks.get(&task_id) {
-                            let _ = self.persistence_manager.save_task(&task);
-                        }
+                        self.settle_task(&task_id, None);
                     } else {
                         let total_count = pending_files.len();
                         let total_bytes: u64 = pending_files.iter().map(|f| f.file_size).sum();
@@ -6127,18 +6088,7 @@ impl AutoBackupManager {
                                 &task_id, config, upload_files,
                                 Some(crate::uploader::conflict::UploadConflictStrategy::Overwrite),
                             ).await?;
-                            if let Some(mut task) = self.tasks.get_mut(&task_id) {
-                                for p in &processed {
-                                    if let Some(pf) =
-                                        task.pending_files.iter_mut().find(|f| f.id == p.id)
-                                    {
-                                        pf.status = p.status;
-                                        pf.related_task_id = p.related_task_id.clone();
-                                        pf.updated_at = p.updated_at;
-                                        pf.error_message = p.error_message.clone();
-                                    }
-                                }
-                            }
+                            self.merge_processed_files(&task_id, processed);
                         }
 
                         // 创建下载传输任务
@@ -6150,18 +6100,7 @@ impl AutoBackupManager {
                                 &task_id, config, download_files,
                                 Some(crate::uploader::conflict::DownloadConflictStrategy::Overwrite),
                             ).await?;
-                            if let Some(mut task) = self.tasks.get_mut(&task_id) {
-                                for p in &processed {
-                                    if let Some(pf) =
-                                        task.pending_files.iter_mut().find(|f| f.id == p.id)
-                                    {
-                                        pf.status = p.status;
-                                        pf.related_task_id = p.related_task_id.clone();
-                                        pf.updated_at = p.updated_at;
-                                        pf.error_message = p.error_message.clone();
-                                    }
-                                }
-                            }
+                            self.merge_processed_files(&task_id, processed);
                         }
 
                         tracing::info!("Sync 断点续传已排队: task={}", task_id);
@@ -6239,25 +6178,7 @@ impl AutoBackupManager {
                         sync_task_id,
                         e
                     );
-                    if let Some(mut task) = self.tasks.get_mut(&sync_task_id) {
-                        task.status = BackupTaskStatus::Failed;
-                        task.error_message = Some(format!("{}", e));
-                        task.completed_at = Some(Utc::now());
-                    }
-                    if let Some(task) = self.tasks.get(&sync_task_id) {
-                        if let Err(e) = self.persistence_manager.save_task(&task) {
-                            tracing::warn!("持久化失败的同步任务失败: {}", e);
-                        }
-                    }
-                    let owner_uid_for_event =
-                        self.tasks.get(&sync_task_id).and_then(|t| t.owner_uid);
-                    Self::publish_status_changed_static(
-                        &self.ws_manager,
-                        &sync_task_id,
-                        "preparing",
-                        "failed",
-                        owner_uid_for_event,
-                    );
+                    self.settle_task(&sync_task_id, Some(e.to_string()));
                 }
                 return Ok(());
             }
@@ -6988,8 +6909,8 @@ impl AutoBackupManager {
                     file_task.updated_at = Utc::now();
                     if success {
                         file_task.status = BackupFileStatus::Completed;
+                        file_task.transferred_bytes = file_task.file_size;
                         task.completed_count += 1;
-                        task.transferred_bytes += file_task.file_size;
                         tracing::debug!("文件任务 {} 已完成", file_task_id);
                     } else {
                         file_task.status = BackupFileStatus::Failed;
@@ -7039,6 +6960,8 @@ impl AutoBackupManager {
                     ));
                 }
                 task.transfer_task_map.remove(transfer_task_id);
+                // 进度通知已计入过这个文件，只能重算，不能再累加文件大小
+                task.transferred_bytes = Self::sum_transferred_bytes(&task.pending_files);
             }
 
             // 发送进度事件（非阻塞）
@@ -7380,16 +7303,42 @@ impl AutoBackupManager {
     /// 但如果所有文件在创建/启动阶段就被处理掉（全部跳过、create 失败、start/resume 失败、
     /// owner_uid 缺失等），可能根本没有任何 pending 子任务，也就不会再有 transfer 通知触发
     /// 结算——父任务会永久停在 `Transferring`、file_task 永久 `WaitingTransfer`。此处在
-    /// 创建流程末尾兜底：若 pending 集合为空且父任务尚未进入终态，按 completed/failed 计数
-    /// 结算并持久化、发事件、清理内存。
-    ///
-    /// 幂等：已是终态（Completed/Failed/PartiallyCompleted/Cancelled）则跳过，避免与
-    /// `handle_transfer_completed` 重复结算。
-    ///
-    /// 防自死锁：在 `get_mut` 写 guard 内只计算与持久化，取出 publish 所需字段后释放 guard，
-    /// 再调用会反查 `self.tasks.get` 的 publish_* 方法。
+    /// 创建流程末尾兜底：若 pending 集合为空且父任务尚未进入终态，按 completed/failed 计数结算
     fn finalize_backup_task_if_no_pending(&self, task_id: &str) {
-        let settle = if let Some(mut task) = self.tasks.get_mut(task_id) {
+        self.settle_task(task_id, None);
+    }
+
+    /// 见 [`Self::settle_task_static`]
+    fn settle_task(&self, task_id: &str, error: Option<String>) {
+        Self::settle_task_static(
+            &self.tasks,
+            &self.persistence_manager,
+            &self.ws_manager,
+            task_id,
+            error,
+        );
+    }
+
+    /// 结束备份任务的统一收尾：写终态 → 存库 → 移出内存 → 发事件
+    ///
+    /// `error` 为执行中断的原因；`None` 表示正常结束，按 completed/failed 计数判定终态。
+    /// 仍有传输子任务时不结算，由 `handle_transfer_completed` 在最后一个完成时处理；
+    /// 出错时还没开始的文件记为失败，避免其余文件传完后被当成全部成功。
+    ///
+    /// 幂等：已是终态则跳过，避免与 `handle_transfer_completed`、`cancel_task` 重复结算。
+    /// 先移出内存再发事件：前端收到事件后查到的活跃数才准确，发事件时也不持有 DashMap 锁。
+    fn settle_task_static(
+        tasks: &DashMap<String, BackupTask>,
+        persistence_manager: &BackupPersistenceManager,
+        ws_manager: &Arc<RwLock<Option<Weak<WebSocketManager>>>>,
+        task_id: &str,
+        error: Option<String>,
+    ) {
+        let (old_status, saved) = {
+            let Some(mut entry) = tasks.get_mut(task_id) else {
+                return;
+            };
+            let task = entry.value_mut();
             if matches!(
                 task.status,
                 BackupTaskStatus::Completed
@@ -7397,67 +7346,128 @@ impl AutoBackupManager {
                     | BackupTaskStatus::PartiallyCompleted
                     | BackupTaskStatus::Cancelled
             ) {
-                None
-            } else if task.pending_upload_task_ids.is_empty()
-                && task.pending_download_task_ids.is_empty()
-            {
-                let old_status = format!("{:?}", task.status);
-                // 与 handle_transfer_completed 完全一致的终态判定
-                if task.failed_count == 0 {
-                    task.status = BackupTaskStatus::Completed;
-                } else if task.completed_count > 0 {
-                    task.status = BackupTaskStatus::PartiallyCompleted;
-                } else {
-                    task.status = BackupTaskStatus::Failed;
-                }
-                task.completed_at = Some(Utc::now());
-                let new_status = format!("{:?}", task.status);
-                let final_status = task.status;
-                let error_message = task.error_message.clone();
-                let owner_uid = task.owner_uid;
-
-                if let Err(e) = self.persistence_manager.save_task(&task) {
-                    tracing::warn!("兜底结算持久化备份任务失败: task={}, error={}", task_id, e);
-                }
-                tracing::info!(
-                    "兜底结算备份任务 {}: 无 pending 子任务, completed={}, failed={}, skipped={}, status={}",
-                    task_id, task.completed_count, task.failed_count, task.skipped_count, new_status
-                );
-                Some((
-                    old_status,
-                    new_status,
-                    final_status,
-                    error_message,
-                    owner_uid,
-                ))
-            } else {
-                None
+                return;
             }
-        } else {
-            None
+
+            let has_error = error.is_some();
+            if let Some(error) = error {
+                let mut unstarted = Vec::new();
+                for file in &mut task.pending_files {
+                    if file.status == BackupFileStatus::Pending {
+                        file.status = BackupFileStatus::Failed;
+                        file.error_message = Some(error.clone());
+                        file.updated_at = Utc::now();
+                        unstarted.push(file.clone());
+                    }
+                }
+                task.failed_count += unstarted.len();
+                task.error_message = Some(error);
+                if let Err(e) =
+                    persistence_manager.save_file_tasks_batch(&unstarted, &task.config_id)
+                {
+                    tracing::warn!("持久化未开始的文件失败: task={}, error={}", task_id, e);
+                }
+            }
+
+            if !task.pending_upload_task_ids.is_empty()
+                || !task.pending_download_task_ids.is_empty()
+            {
+                return;
+            }
+
+            let old_status = format!("{:?}", task.status);
+            // 与 handle_transfer_completed 一致的终态判定
+            task.status = if task.failed_count == 0 && !has_error {
+                BackupTaskStatus::Completed
+            } else if task.completed_count > 0 {
+                BackupTaskStatus::PartiallyCompleted
+            } else {
+                BackupTaskStatus::Failed
+            };
+            task.sub_phase = None;
+            task.completed_at = Some(Utc::now());
+
+            let saved = persistence_manager.save_task(task);
+            if let Err(e) = &saved {
+                tracing::error!("持久化备份任务终态失败: task={}, error={}", task_id, e);
+            }
+            tracing::info!(
+                "备份任务已结束: task={}, completed={}, failed={}, skipped={}, status={:?}",
+                task_id,
+                task.completed_count,
+                task.failed_count,
+                task.skipped_count,
+                task.status
+            );
+            (old_status, saved.is_ok())
         };
 
-        // 已释放 get_mut guard，安全调用反查 DashMap 的 publish_*
-        if let Some((old_status, new_status, final_status, error_message, owner_uid)) = settle {
-            self.publish_status_changed_with_owner(task_id, &old_status, &new_status, owner_uid);
+        // 存库失败时保留内存中的记录，防止数据丢失
+        let task = if saved {
+            tasks.remove(task_id).map(|(_, task)| task)
+        } else {
+            tasks.get(task_id).map(|task| task.clone())
+        };
+        let Some(task) = task else {
+            return;
+        };
 
-            if let Some(task_entry) = self.tasks.get(task_id) {
-                let task = task_entry.value();
-                Self::publish_progress_static(&self.ws_manager, task);
-                if matches!(
-                    final_status,
-                    BackupTaskStatus::Completed | BackupTaskStatus::PartiallyCompleted
-                ) {
-                    self.publish_task_completed(task);
+        Self::publish_status_changed_static(
+            ws_manager,
+            task_id,
+            &old_status,
+            &format!("{:?}", task.status),
+            task.owner_uid,
+        );
+        Self::publish_progress_static(ws_manager, &task);
+        if task.status == BackupTaskStatus::Failed {
+            let error = task.error_message.as_deref().unwrap_or("所有文件传输失败");
+            Self::publish_task_failed_static(ws_manager, task_id, error, task.owner_uid);
+        } else {
+            Self::publish_task_completed_static(ws_manager, &task);
+        }
+    }
+
+    /// 备份任务的已传输字节数：已完成的文件按文件大小，其余按实际已传输
+    fn sum_transferred_bytes(files: &[BackupFileTask]) -> u64 {
+        files
+            .iter()
+            .map(|f| {
+                if f.status == BackupFileStatus::Completed {
+                    f.file_size
+                } else {
+                    f.transferred_bytes
                 }
-            }
-            if matches!(final_status, BackupTaskStatus::Failed) {
-                let msg = error_message.unwrap_or_else(|| "所有文件传输失败".to_string());
-                self.publish_task_failed(task_id, &msg);
-            }
+            })
+            .sum()
+    }
 
-            // 任务进入终态后从 DashMap 移除（与 handle_transfer_completed 一致）
-            self.cleanup_completed_task(task_id);
+    /// 把创建传输任务后的文件信息合并回备份任务
+    ///
+    /// `processed` 是创建前的副本：创建期间已经开始或结束的文件，以内存中由传输通知
+    /// 更新的状态为准，不能用副本覆盖。
+    fn merge_processed_files(&self, task_id: &str, processed: Vec<BackupFileTask>) {
+        let Some(mut task) = self.tasks.get_mut(task_id) else {
+            return;
+        };
+        let mut processed: std::collections::HashMap<String, BackupFileTask> =
+            processed.into_iter().map(|f| (f.id.clone(), f)).collect();
+        for file in &mut task.pending_files {
+            let Some(new) = processed.remove(&file.id) else {
+                continue;
+            };
+            file.related_task_id = new.related_task_id;
+            file.encrypted_name = new.encrypted_name;
+            if matches!(
+                file.status,
+                BackupFileStatus::Pending
+                    | BackupFileStatus::Checking
+                    | BackupFileStatus::WaitingTransfer
+            ) {
+                file.status = new.status;
+                file.error_message = new.error_message;
+                file.updated_at = new.updated_at;
+            }
         }
     }
 
@@ -7522,19 +7532,7 @@ impl AutoBackupManager {
             }
 
             // 重新计算备份任务的总已传输字节数
-            let total_transferred: u64 = task
-                .pending_files
-                .iter()
-                .map(|f| {
-                    if matches!(f.status, BackupFileStatus::Completed) {
-                        f.file_size // 已完成的文件用文件大小
-                    } else {
-                        f.transferred_bytes // 未完成的文件用已传输字节数
-                    }
-                })
-                .sum();
-
-            task.transferred_bytes = total_transferred;
+            task.transferred_bytes = Self::sum_transferred_bytes(&task.pending_files);
 
             // 发送进度事件到 WebSocket（实时更新前端）
             Self::publish_progress_static(&self.ws_manager, task);
@@ -7920,8 +7918,8 @@ impl AutoBackupManager {
                     if let Some(success) = transfer_completed {
                         if success && file_task.status != BackupFileStatus::Completed {
                             file_task.status = BackupFileStatus::Completed;
+                            file_task.transferred_bytes = file_task.file_size;
                             task.completed_count += 1;
-                            task.transferred_bytes += file_task.file_size;
                             updated = true;
                         } else if !success && file_task.status != BackupFileStatus::Failed {
                             file_task.status = BackupFileStatus::Failed;
@@ -7947,6 +7945,8 @@ impl AutoBackupManager {
                     }
                 }
             }
+
+            task.transferred_bytes = Self::sum_transferred_bytes(&task.pending_files);
 
             let all_completed = task.pending_upload_task_ids.is_empty()
                 && task.pending_download_task_ids.is_empty();
@@ -9649,21 +9649,7 @@ impl AutoBackupManager {
 
         // 如果没有文件需要备份，直接完成
         if is_empty {
-            if let Some(mut task) = self.tasks.get_mut(&task_id) {
-                task.status = BackupTaskStatus::Completed;
-                task.completed_at = Some(Utc::now());
-            }
-            Self::publish_status_changed_static(
-                &self.ws_manager,
-                &task_id,
-                "preparing",
-                "completed",
-                config.owner_uid,
-            );
-            // 发送任务完成事件
-            if let Some(task) = self.tasks.get(&task_id) {
-                Self::publish_task_completed_static(&self.ws_manager, &task);
-            }
+            self.settle_task(&task_id, None);
             return Ok(());
         }
 
@@ -9688,9 +9674,7 @@ impl AutoBackupManager {
             .await?;
 
         // 🔥 修复：把处理后的文件任务放回 task.pending_files，更新状态
-        if let Some(mut task) = self.tasks.get_mut(&task_id) {
-            task.pending_files = processed_files;
-        }
+        self.merge_processed_files(&task_id, processed_files);
 
         // 🔥 兜底结算：若所有文件都在创建/启动阶段被处理掉（全部跳过/创建失败/start 失败/
         // owner_uid 缺失），父任务可能无任何 pending 子任务，不会再有 transfer 通知触发结算。
@@ -10064,21 +10048,7 @@ impl AutoBackupManager {
         }
 
         if is_empty {
-            if let Some(mut task) = self.tasks.get_mut(&task_id) {
-                task.status = BackupTaskStatus::Completed;
-                task.completed_at = Some(Utc::now());
-            }
-            Self::publish_status_changed_static(
-                &self.ws_manager,
-                &task_id,
-                "preparing",
-                "completed",
-                config.owner_uid,
-            );
-            // 发送任务完成事件
-            if let Some(task) = self.tasks.get(&task_id) {
-                Self::publish_task_completed_static(&self.ws_manager, &task);
-            }
+            self.settle_task(&task_id, None);
             return Ok(());
         }
 
@@ -10103,9 +10073,7 @@ impl AutoBackupManager {
             .await?;
 
         // 🔥 修复：把处理后的文件任务放回 task.pending_files，更新状态
-        if let Some(mut task) = self.tasks.get_mut(&task_id) {
-            task.pending_files = processed_files;
-        }
+        self.merge_processed_files(&task_id, processed_files);
 
         // 🔥 兜底结算：若所有文件都在创建/启动阶段被处理掉（全部跳过/创建失败/resume 失败/
         // 目录创建失败），父任务可能无任何 pending 子任务，不会再有 transfer 通知触发结算。
@@ -10275,27 +10243,7 @@ impl AutoBackupManager {
 
         // 如果没有传输任务（仅有 state_updates），直接标记完成
         if total_count == 0 {
-            if let Some(mut task) = self.tasks.get_mut(task_id) {
-                task.status = BackupTaskStatus::Completed;
-                task.sub_phase = None;
-                task.completed_at = Some(Utc::now());
-            }
-            // 持久化已完成状态，避免重启后重复执行
-            if let Some(task) = self.tasks.get(task_id) {
-                if let Err(e) = self.persistence_manager.save_task(&task) {
-                    tracing::warn!("持久化仅状态更新的同步任务失败: {}", e);
-                }
-            }
-            Self::publish_status_changed_static(
-                &self.ws_manager,
-                task_id,
-                "preparing",
-                "completed",
-                config.owner_uid,
-            );
-            if let Some(task) = self.tasks.get(task_id) {
-                Self::publish_task_completed_static(&self.ws_manager, &task);
-            }
+            self.settle_task(task_id, None);
             // needs_full_sync 仅在没有传输时立即清除（无传输风险）
             if config.needs_full_sync {
                 if let Some(mut cfg) = self.configs.get_mut(&config.id) {
@@ -10437,18 +10385,7 @@ impl AutoBackupManager {
                 .await?;
 
             // 合并处理后的上传文件状态回 pending_files
-            if let Some(mut task) = self.tasks.get_mut(task_id) {
-                for processed in &processed_uploads {
-                    if let Some(pending) =
-                        task.pending_files.iter_mut().find(|f| f.id == processed.id)
-                    {
-                        pending.status = processed.status;
-                        pending.related_task_id = processed.related_task_id.clone();
-                        pending.updated_at = processed.updated_at;
-                        pending.error_message = processed.error_message.clone();
-                    }
-                }
-            }
+            self.merge_processed_files(task_id, processed_uploads);
         }
 
         // Step 2: 创建下载传输任务
@@ -10477,18 +10414,7 @@ impl AutoBackupManager {
                 .await?;
 
             // 合并处理后的下载文件状态回 pending_files
-            if let Some(mut task) = self.tasks.get_mut(task_id) {
-                for processed in &processed_downloads {
-                    if let Some(pending) =
-                        task.pending_files.iter_mut().find(|f| f.id == processed.id)
-                    {
-                        pending.status = processed.status;
-                        pending.related_task_id = processed.related_task_id.clone();
-                        pending.updated_at = processed.updated_at;
-                        pending.error_message = processed.error_message.clone();
-                    }
-                }
-            }
+            self.merge_processed_files(task_id, processed_downloads);
         }
 
         // needs_full_sync 不在此处清除 — 由 handle_transfer_completed 在所有传输完成后清除
@@ -11193,25 +11119,7 @@ impl AutoBackupManager {
                     task_id,
                     e
                 );
-                if let Some(mut task) = self.tasks.get_mut(&task_id) {
-                    task.status = BackupTaskStatus::Failed;
-                    task.sub_phase = None;
-                    task.error_message = Some(format!("Watch同步备份失败: {}", e));
-                    task.completed_at = Some(Utc::now());
-                }
-                if let Some(task) = self.tasks.get(&task_id) {
-                    if let Err(e) = self.persistence_manager.save_task(&task) {
-                        tracing::warn!("持久化失败任务失败: {}", e);
-                    }
-                }
-                let owner_uid_for_event = self.tasks.get(&task_id).and_then(|t| t.owner_uid);
-                Self::publish_status_changed_static(
-                    &self.ws_manager,
-                    &task_id,
-                    "preparing",
-                    "failed",
-                    owner_uid_for_event,
-                );
+                self.settle_task(&task_id, Some(format!("Watch同步备份失败: {}", e)));
             }
             return Ok(());
         }
@@ -12251,6 +12159,235 @@ mod update_config_tests {
             .await;
         manager.set_upload_manager(upload_mgr.clone());
         upload_mgr
+    }
+
+    fn upload_file(parent: &str, id: &str, status: BackupFileStatus) -> BackupFileTask {
+        let now = Utc::now();
+        BackupFileTask {
+            id: id.into(),
+            parent_task_id: parent.into(),
+            local_path: id.into(),
+            remote_path: format!("/remote/{id}"),
+            file_size: 100,
+            head_md5: None,
+            fs_id: None,
+            status,
+            sub_phase: None,
+            skip_reason: None,
+            encrypted: false,
+            encrypted_name: None,
+            temp_encrypted_path: None,
+            transferred_bytes: 0,
+            decrypt_progress: None,
+            error_message: None,
+            retry_count: 0,
+            related_task_id: None,
+            backup_operation_type: Some(BackupOperationType::Upload),
+            sync_remote_mtime: None,
+            sync_remote_size: None,
+            sync_remote_fs_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// 插入一个传输中的备份任务，`uploading` 里的文件已有同名的上传子任务
+    fn insert_transferring(
+        manager: &AutoBackupManager,
+        id: &str,
+        files: Vec<BackupFileTask>,
+        uploading: &[&str],
+    ) {
+        let mut task = task_with_status("c1", BackupTaskStatus::Transferring);
+        task.id = id.into();
+        task.total_count = files.len();
+        task.total_bytes = files.iter().map(|f| f.file_size).sum();
+        task.pending_files = files;
+        for file in uploading {
+            task.pending_upload_task_ids.insert(file.to_string());
+            task.transfer_task_map
+                .insert(file.to_string(), file.to_string());
+        }
+        manager.persistence_manager.save_task(&task).unwrap();
+        manager.tasks.insert(id.into(), task);
+    }
+
+    /// 等任务移出内存，返回落库的记录
+    async fn wait_settled(manager: &AutoBackupManager, id: &str) -> BackupTask {
+        for _ in 0..500 {
+            if manager.tasks.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(manager.get_status_nonblocking().active_task_count, 0);
+        manager.persistence_manager.load_task(id).unwrap().unwrap()
+    }
+
+    /// 没有文件要传的备份要真正结束：移出内存（活跃数归零）并落库为已完成
+    #[tokio::test]
+    async fn test_empty_backup_is_settled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let source = tempfile::TempDir::new().unwrap();
+        let manager = test_manager(dir.path()).await;
+        let mut config = test_config("c1", BackupDirection::Upload);
+        config.local_path = source.path().into();
+        manager.configs.insert("c1".into(), config.clone());
+
+        let id = manager.trigger_backup("c1").await.unwrap();
+        let task = wait_settled(&manager, &id).await;
+        assert_eq!(task.status, BackupTaskStatus::Completed);
+        assert!(task.completed_at.is_some());
+
+        for upload in [true, false] {
+            let id = manager
+                .create_backup_task_record(&config, TriggerType::Poll)
+                .await
+                .unwrap();
+            let (task_id, config) = (id.clone(), config.clone());
+            if upload {
+                manager
+                    .execute_upload_backup_with_files(task_id, config, vec![])
+                    .await
+            } else {
+                manager
+                    .execute_download_backup_with_files(task_id, config, vec![])
+                    .await
+            }
+            .unwrap();
+            let task = wait_settled(&manager, &id).await;
+            assert_eq!(task.status, BackupTaskStatus::Completed);
+        }
+    }
+
+    /// 执行出错的备份也要移出内存，并把失败原因落库
+    #[tokio::test]
+    async fn test_failed_backup_is_settled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = test_manager(dir.path()).await;
+        for direction in [
+            BackupDirection::Upload,
+            BackupDirection::Download,
+            BackupDirection::Sync,
+        ] {
+            let mut config = test_config("c1", direction);
+            config.local_path = dir.path().join("missing");
+            manager.configs.insert("c1".into(), config);
+
+            let id = manager.trigger_backup("c1").await.unwrap();
+            let task = wait_settled(&manager, &id).await;
+            assert_eq!(task.status, BackupTaskStatus::Failed, "{direction:?}");
+            assert!(task.error_message.is_some(), "{direction:?}");
+        }
+    }
+
+    /// 中途出错但还有文件在传：等传完再结束，没开始的文件记为失败
+    #[tokio::test]
+    async fn test_error_with_running_uploads_waits_for_them() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = test_manager(dir.path()).await;
+        let files = vec![
+            upload_file("t", "running", BackupFileStatus::Transferring),
+            upload_file("t", "unstarted", BackupFileStatus::Pending),
+        ];
+        insert_transferring(&manager, "t", files, &["running"]);
+
+        manager.settle_task("t", Some("出错".into()));
+        assert_eq!(
+            manager.tasks.get("t").unwrap().status,
+            BackupTaskStatus::Transferring
+        );
+        manager
+            .handle_transfer_completed("running", true, true, None)
+            .await;
+
+        let task = wait_settled(&manager, "t").await;
+        assert_eq!(task.status, BackupTaskStatus::PartiallyCompleted);
+        assert_eq!((task.completed_count, task.failed_count), (1, 1));
+        let (files, _) = manager
+            .persistence_manager
+            .load_file_tasks("t", 1, 10)
+            .unwrap();
+        let file = files.iter().find(|f| f.id == "unstarted").unwrap();
+        assert_eq!(file.status, BackupFileStatus::Failed);
+        assert_eq!(file.error_message.as_deref(), Some("出错"));
+    }
+
+    /// 已传输字节数不重复累加；创建期间就传完的文件不会被旧副本盖掉
+    #[tokio::test]
+    async fn test_transferred_bytes_counted_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = test_manager(dir.path()).await;
+        let files: Vec<_> = ["a", "b"]
+            .map(|id| upload_file("t", id, BackupFileStatus::Pending))
+            .into();
+        insert_transferring(&manager, "t", files.clone(), &["a", "b"]);
+
+        manager.handle_transfer_progress("a", 90, 100, true).await;
+        manager
+            .handle_transfer_completed("a", true, true, None)
+            .await;
+        assert_eq!(manager.tasks.get("t").unwrap().transferred_bytes, 100);
+
+        // 创建循环结束，带回创建前的副本
+        let processed = files
+            .into_iter()
+            .map(|mut f| {
+                f.status = BackupFileStatus::WaitingTransfer;
+                f.related_task_id = Some(f.id.clone());
+                f
+            })
+            .collect();
+        manager.merge_processed_files("t", processed);
+        {
+            let task = manager.tasks.get("t").unwrap();
+            assert_eq!(task.pending_files[0].status, BackupFileStatus::Completed);
+            assert_eq!(
+                task.pending_files[1].status,
+                BackupFileStatus::WaitingTransfer
+            );
+            assert!(task
+                .pending_files
+                .iter()
+                .all(|f| f.related_task_id.is_some()));
+        }
+
+        manager.handle_transfer_progress("b", 50, 100, true).await;
+        assert_eq!(manager.tasks.get("t").unwrap().transferred_bytes, 150);
+        manager
+            .handle_transfer_completed("b", true, true, None)
+            .await;
+        let task = wait_settled(&manager, "t").await;
+        assert_eq!((task.transferred_bytes, task.total_bytes), (200, 200));
+    }
+
+    /// 旧版本留下的零文件任务（库里停在传输中）重启后直接修正为已完成；中断的扫描照常恢复
+    #[tokio::test]
+    async fn test_restore_fixes_stale_empty_task() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = test_manager(dir.path()).await;
+        for (id, status) in [
+            ("stale", BackupTaskStatus::Transferring),
+            ("scanning", BackupTaskStatus::Preparing),
+        ] {
+            let mut task = task_with_status("c1", status);
+            task.id = id.into();
+            manager.persistence_manager.save_task(&task).unwrap();
+        }
+
+        manager.restore_incomplete_tasks().unwrap();
+        assert_eq!(manager.tasks.len(), 1);
+        assert_eq!(
+            manager.tasks.get("scanning").unwrap().status,
+            BackupTaskStatus::Queued
+        );
+        let stale = manager
+            .persistence_manager
+            .load_task("stale")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale.status, BackupTaskStatus::Completed);
+        assert!(stale.completed_at.is_some());
     }
 
     /// 重启续传的过程中取消备份，文件要记为已取消而不是失败
