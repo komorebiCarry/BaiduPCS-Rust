@@ -1229,6 +1229,46 @@ impl BackupPersistenceManager {
         Ok(ids)
     }
 
+    /// 获取任务下未成功文件的加密文件名
+    ///
+    /// 上传任务已不在内存时（如重启前就失败的），只能从这里找到要清理的加密映射。
+    pub fn load_unfinished_encrypted_names(&self, backup_task_id: &str) -> Result<Vec<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow!("获取数据库锁失败: {}", e))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT encrypted_name FROM backup_file_tasks
+             WHERE backup_task_id = ?1
+               AND encrypted_name IS NOT NULL
+               AND status NOT IN ('completed', 'skipped')
+               AND (backup_operation_type IS NULL OR backup_operation_type = 'upload')",
+        )?;
+        let names = stmt
+            .query_map(params![backup_task_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+
+        Ok(names)
+    }
+
+    /// 把任务下未结束的文件标记为已取消，已完成、已跳过和已失败的保持不变
+    pub fn cancel_unfinished_file_tasks(&self, backup_task_id: &str) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow!("获取数据库锁失败: {}", e))?;
+
+        let updated = conn.execute(
+            "UPDATE backup_file_tasks SET status = 'cancelled', updated_at = ?2
+             WHERE backup_task_id = ?1
+               AND status NOT IN ('completed', 'skipped', 'failed', 'cancelled')",
+            params![backup_task_id, chrono::Utc::now().timestamp()],
+        )?;
+
+        Ok(updated)
+    }
+
     /// 根据关联任务ID更新备份文件任务状态为已完成
     ///
     /// 用于服务重启时的兜底同步：当上传/下载任务已归档到历史表时，
@@ -1866,6 +1906,7 @@ fn parse_file_status(s: &str) -> Result<BackupFileStatus> {
         "transferring" => Ok(BackupFileStatus::Transferring),
         "completed" => Ok(BackupFileStatus::Completed),
         "failed" => Ok(BackupFileStatus::Failed),
+        "cancelled" => Ok(BackupFileStatus::Cancelled),
         _ => Err(anyhow!("未知的文件状态: {}", s)),
     }
 }

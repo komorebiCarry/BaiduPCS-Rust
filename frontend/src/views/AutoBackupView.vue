@@ -114,7 +114,24 @@ watch(() => newConfig.value.direction, (direction) => {
 
 // ==================== 方法 ====================
 
+// 只刷新顶部统计，不整页重载；合并短时间内的多次触发
+let statusTimer: ReturnType<typeof setTimeout> | undefined
+let statusRequest = 0
+function refreshManagerStatus() {
+  clearTimeout(statusTimer)
+  statusTimer = setTimeout(async () => {
+    const request = ++statusRequest
+    try {
+      const status = await getManagerStatus()
+      if (request === statusRequest) managerStatus.value = status
+    } catch (e) {
+      console.error('刷新统计失败:', e)
+    }
+  }, 300)
+}
+
 async function loadData() {
+  statusRequest++
   loading.value = true
   error.value = ''
   try {
@@ -188,6 +205,7 @@ async function handleCreateConfig() {
     }
     const config = await createBackupConfig(payload)
     configs.value.push(config)
+    refreshManagerStatus()
     showCreateDialog.value = false
     resetNewConfig()
     newConfigOwnerUid.value = null
@@ -245,6 +263,7 @@ async function handleDeleteConfig(id: string) {
     })
     await deleteBackupConfig(id)
     configs.value = configs.value.filter(c => c.id !== id)
+    refreshManagerStatus()
     ElMessage.success('配置已删除')
   } catch (e: any) {
     if (e !== 'cancel') {
@@ -256,6 +275,7 @@ async function handleDeleteConfig(id: string) {
 async function handleToggleConfig(config: BackupConfig) {
   try {
     const updated = await updateBackupConfig(config.id, { enabled: !config.enabled })
+    refreshManagerStatus()
     const index = configs.value.findIndex(c => c.id === config.id)
     if (index !== -1) {
       configs.value[index] = updated
@@ -363,6 +383,7 @@ async function handleSaveEdit() {
 async function handleTriggerBackup(configId: string) {
   try {
     await triggerBackup(configId)
+    refreshManagerStatus()
     await loadActiveTaskForConfig(configId)
   } catch (e: any) {
     error.value = e.message || '触发备份失败'
@@ -386,7 +407,8 @@ function getFileStatusText(status: string): string {
     waiting_transfer: '等待传输',
     transferring: '传输中',
     completed: '已完成',
-    failed: '失败'
+    failed: '失败',
+    cancelled: '已取消'
   }
   return statusMap[status] || status
 }
@@ -485,6 +507,7 @@ async function cancelWithConfirm(task: BackupTask, configName: string, stillActi
     if (!await confirmBackupCancel(task, configName)) return
     if (!stillActive()) return
     await cancelBackupTask(task.id)
+    refreshManagerStatus()
     const current = selectedTasks.value.find(t => t.id === task.id)
     if (current) current.status = 'cancelled'
     ElMessage.success('已取消本次备份')
@@ -639,6 +662,7 @@ function handleBackupEvent(event: BackupEvent) {
 
   switch (event.event_type) {
     case 'created':
+      refreshManagerStatus()
       // 新任务创建，刷新对应配置的活跃任务
       if (configId) {
         loadActiveTaskForConfig(configId)
@@ -651,6 +675,7 @@ function handleBackupEvent(event: BackupEvent) {
       break
 
     case 'status_changed':
+      refreshManagerStatus()
       // 状态变更，刷新活跃任务
       findConfigIdByTaskId(event.task_id).then(foundConfigId => {
         if (foundConfigId) {
@@ -970,6 +995,7 @@ function setupWebSocket() {
     wsConnected.value = state === 'connected'
     updateAutoRefresh()
     if (!wasConnected && wsConnected.value) {
+      refreshManagerStatus()
       loadActiveTasksForAllConfigs()
     }
   })
@@ -1015,6 +1041,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearTimeout(statusTimer)
   cleanupWebSocket()
   window.removeEventListener('multi-account:active-changed', handleActiveChanged)
 })

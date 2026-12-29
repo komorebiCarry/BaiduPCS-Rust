@@ -339,16 +339,24 @@ function getFileStatusText(status: BackupFileStatus): string {
     waiting_transfer: '等待传输',
     transferring: '传输中',
     completed: '已完成',
-    failed: '失败'
+    failed: '失败',
+    cancelled: '已取消'
   }
   return statusMap[status] || status
+}
+
+// 文件的展示状态：旧版本取消备份时没有更新文件状态，未结束的按已取消展示
+function displayStatus(fileTask: BackupFileTask): BackupFileStatus {
+  const finished = ['completed', 'skipped', 'failed'].includes(fileTask.status)
+  return task.value?.status === 'cancelled' && !finished ? 'cancelled' : fileTask.status
 }
 
 // 获取文件状态图标
 function getFileStatusIcon(status: BackupFileStatus) {
   switch (status) {
     case 'completed': return Check
-    case 'failed': return Close
+    case 'failed':
+    case 'cancelled': return Close
     case 'skipped': return Filter
     case 'checking':
     case 'encrypting':
@@ -602,9 +610,9 @@ function canRetryFile(fileTask: BackupFileTask): boolean {
                       size="small"
                   >
                     <el-icon class="status-icon-small">
-                      <component :is="getFileStatusIcon(fileTask.status)" />
+                      <component :is="getFileStatusIcon(displayStatus(fileTask))" />
                     </el-icon>
-                    {{ getFileStatusText(fileTask.status) }}
+                    {{ getFileStatusText(displayStatus(fileTask)) }}
                   </el-tag>
 
                   <!-- 跳过原因 -->

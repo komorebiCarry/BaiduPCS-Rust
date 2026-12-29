@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   listBackupConfigs: vi.fn(), getEncryptionStatus: vi.fn(), getManagerStatus: vi.fn(),
   listBackupTasks: vi.fn(), listFileTasks: vi.fn(), cancelBackupTask: vi.fn(),
 }))
+const ws = vi.hoisted(() => ({ emit: (_event: unknown) => {} }))
 
 vi.mock('@/api/autobackup', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/autobackup')>(),
@@ -22,7 +23,10 @@ vi.mock('@/utils/websocket', () => ({
   getWebSocketClient: () => ({
     subscribe: vi.fn(),
     unsubscribe: vi.fn(),
-    onBackupEvent: () => () => {},
+    onBackupEvent: (callback: (event: unknown) => void) => {
+      ws.emit = callback
+      return () => {}
+    },
     onConnectionStateChange: (callback: (state: string) => void) => {
       callback('connected')
       return () => {}
@@ -30,7 +34,11 @@ vi.mock('@/utils/websocket', () => ({
   }),
 }))
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  vi.clearAllMocks()
+})
 
 it('主卡片取消备份：先确认，确认期间防重复点击，成功后提示', async () => {
   const task = {
@@ -77,6 +85,37 @@ it('主卡片取消备份：先确认，确认期间防重复点击，成功后�
     await flushPromises()
     expect(api.cancelBackupTask).toHaveBeenCalledExactlyOnceWith('t1')
     expect(success).toHaveBeenCalledOnce()
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('任务状态变化时只刷新统计卡片，不整页重载', async () => {
+  vi.useFakeTimers()
+  api.listBackupConfigs.mockResolvedValue([])
+  api.getEncryptionStatus.mockResolvedValue({})
+  api.getManagerStatus.mockResolvedValue({ config_count: 0, active_task_count: 0 })
+  const wrapper = mount(AutoBackupView, {
+    global: {
+      plugins: [ElementPlus],
+      stubs: {
+        FilePickerModal: true, NetdiskPathSelector: true, BackupTaskDetail: true,
+        AccountFilter: true, AccountBadge: true, AccountSelect: true, ElDialog: true,
+      },
+    },
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(1000)
+    api.getManagerStatus.mockClear()
+    api.getManagerStatus.mockResolvedValue({ config_count: 7, active_task_count: 3 })
+
+    ws.emit({ event_type: 'created', task_id: 't1', config_id: null })
+    ws.emit({ event_type: 'status_changed', task_id: 't1', old_status: 'queued', new_status: 'transferring' })
+    await vi.advanceTimersByTimeAsync(1000)
+
+    expect(api.getManagerStatus).toHaveBeenCalledOnce()
+    expect(api.listBackupConfigs).toHaveBeenCalledOnce()
+    expect(wrapper.findAll('.stat-value').slice(0, 2).map(e => e.text())).toEqual(['7', '3'])
   } finally {
     wrapper.unmount()
   }

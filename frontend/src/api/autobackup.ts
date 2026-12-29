@@ -137,7 +137,7 @@ export interface BackupTask {
 }
 
 /** 文件备份状态 */
-export type BackupFileStatus = 'pending' | 'checking' | 'skipped' | 'encrypting' | 'decrypting' | 'waiting_transfer' | 'transferring' | 'completed' | 'failed'
+export type BackupFileStatus = 'pending' | 'checking' | 'skipped' | 'encrypting' | 'decrypting' | 'waiting_transfer' | 'transferring' | 'completed' | 'failed' | 'cancelled'
 
 /** 过滤原因类型 */
 export type FilterReasonType =

@@ -30,6 +30,53 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+/// 上传加密的临时目录（与自动备份共用）
+const ENCRYPT_TEMP_DIR: &str = "config/temp";
+
+/// 加密任务在网盘上的文件名，同时也是本地加密临时文件名；未加密的任务返回 `None`
+fn encrypted_file_name(task: &UploadTask) -> Option<String> {
+    if !task.encrypt_enabled {
+        return None;
+    }
+    Path::new(&task.remote_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+}
+
+/// 删除加密临时文件，包括未写完的半成品（`<加密文件名>.<随机串>.part`）
+pub(crate) fn remove_encrypted_temp_files(names: &[String]) {
+    remove_encrypted_temp_files_in(Path::new(ENCRYPT_TEMP_DIR), names)
+}
+
+fn remove_encrypted_temp_files_in(dir: &Path, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        let owner = file_name
+            .strip_suffix(".part")
+            .and_then(|s| s.rsplit_once('.'))
+            .map_or(file_name, |(owner, _)| owner);
+        if !names.contains(owner) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => info!("已删除加密临时文件: {:?}", entry.path()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("删除加密临时文件失败: {:?}, {}", entry.path(), e),
+        }
+    }
+}
+
 /// 跳过秒传模式下 precreate 意外返回"秒传成功"时的错误信息
 const NORAPID_UNEXPECTED_RAPID_MSG: &str =
     "跳过秒传：预创建意外返回了秒传结果，为避免文件内容异常已中止，请检查网盘中的目标文件，或关闭\"跳过秒传\"后重试";
@@ -59,6 +106,14 @@ pub struct UploadTaskInfo {
     pub restored_upload_id: Option<String>,
     /// 🔥 恢复的已完成分片信息（延迟创建分片管理器时使用）
     pub restored_completed_chunks: Option<RestoredChunkInfo>,
+}
+
+impl UploadTaskInfo {
+    /// 作废当前这轮运行并换上新的令牌和暂停标志，供被抢占的任务重新排队后再次启动
+    fn abort_run(&mut self) {
+        std::mem::take(&mut self.is_paused).store(true, Ordering::SeqCst);
+        std::mem::take(&mut self.cancel_token).cancel();
+    }
 }
 
 /// 恢复任务时保存的分片信息（用于延迟创建分片管理器）
@@ -519,9 +574,10 @@ impl UploadManager {
     /// * `task_slot_pool` - 任务槽池（用于失败时释放槽位）
     /// * `persistence_manager` - 持久化管理器（用于更新错误信息）
     /// * `encryption_config_store` - 加密配置存储（用于读取密钥）
+    /// * `cancel_token` - 本轮运行的取消令牌，取消后停止加密并删除半成品
     ///
     /// # 返回
-    /// 加密后的临时文件路径，如果加密失败则返回错误
+    /// 加密后的临时文件路径；加密失败或中途被暂停/取消则返回错误
     async fn execute_encryption(
         task: &Arc<Mutex<UploadTask>>,
         task_id: &str,
@@ -535,6 +591,7 @@ impl UploadManager {
         backup_notification_tx: Option<
             &tokio::sync::mpsc::UnboundedSender<BackupTransferNotification>,
         >,
+        cancel_token: &CancellationToken,
     ) -> Result<PathBuf> {
         use crate::autobackup::config::EncryptionAlgorithm;
         use crate::encryption::service::EncryptionService;
@@ -654,6 +711,15 @@ impl UploadManager {
         // 1. 更新任务状态为 Encrypting
         {
             let mut t = task.lock().await;
+            if t.status == UploadTaskStatus::Paused {
+                // 启动途中被暂停：持锁归还槽位，避免误放「继续」后重新分配的槽位
+                t.slot_id = None;
+                task_slot_pool.release_fixed_slot(task_id).await;
+                anyhow::bail!("任务已暂停");
+            }
+            if cancel_token.is_cancelled() || t.status == UploadTaskStatus::Encrypting {
+                anyhow::bail!("任务已取消或已在加密");
+            }
             t.mark_encrypting();
         }
 
@@ -701,7 +767,7 @@ impl UploadManager {
         }
 
         // 3. 生成临时加密文件路径（使用应用的 config/temp 目录，与自动备份共用）
-        let temp_dir = PathBuf::from("config/temp");
+        let temp_dir = PathBuf::from(ENCRYPT_TEMP_DIR);
         // 确保临时目录存在
         if let Err(e) = std::fs::create_dir_all(&temp_dir) {
             let error_msg = format!("创建临时目录失败: {}", e);
@@ -743,6 +809,13 @@ impl UploadManager {
                 })
         };
         let encrypted_path = temp_dir.join(&encrypted_filename);
+        // 先写入独立的半成品，完成后再改名：暂停后立即继续时，旧的一轮可能还没退出
+        remove_encrypted_temp_files(std::slice::from_ref(&encrypted_filename));
+        let part_path = temp_dir.join(format!(
+            "{}.{}.part",
+            encrypted_filename,
+            uuid::Uuid::new_v4().simple()
+        ));
 
         // 4. 从配置中读取加密密钥，如果不存在则生成新密钥并保存
         // 🔥 同时获取 key_version，用于保存到任务中（支持密钥轮换后解密）
@@ -823,7 +896,8 @@ impl UploadManager {
         // 5. 执行加密（带进度回调）
         // 使用 spawn_blocking 执行同步加密操作
         let local_path_clone = local_path.to_path_buf();
-        let encrypted_path_clone = encrypted_path.clone();
+        let part_path_clone = part_path.clone();
+        let encrypt_cancel_token = cancel_token.clone();
 
         // 🔥 创建进度通道，用于从同步回调发送进度到异步上下文
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
@@ -897,9 +971,9 @@ impl UploadManager {
             let last_progress_time =
                 std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
 
-            encryption_service.encrypt_file_with_progress(
+            encryption_service.encrypt_file_with_progress_cancellable(
                 &local_path_clone,
-                &encrypted_path_clone,
+                &part_path_clone,
                 |processed, total| {
                     // 限制进度更新频率（每 100ms 或每 1% 更新一次）
                     let progress = (processed as f64 / total as f64) * 100.0;
@@ -920,6 +994,7 @@ impl UploadManager {
                         let _ = progress_tx.send((processed, total));
                     }
                 },
+                || encrypt_cancel_token.is_cancelled(),
             )
         })
         .await
@@ -928,6 +1003,19 @@ impl UploadManager {
         // 🔥 等待进度监听任务结束（加密完成后 channel 会关闭）
         let _ = progress_handle.await;
 
+        // 持锁检查取消并落位：要么这里看到取消并删除半成品，要么删除任务时能删到成品
+        let mut t = task.lock().await;
+        if cancel_token.is_cancelled() {
+            drop(t);
+            let _ = std::fs::remove_file(&part_path);
+            info!("加密期间任务被暂停或取消，已停止: task_id={}", task_id);
+            anyhow::bail!("任务已暂停或取消");
+        }
+        let encrypt_result = encrypt_result.and_then(|metadata| {
+            std::fs::rename(&part_path, &encrypted_path).context("保存加密文件失败")?;
+            Ok(metadata)
+        });
+
         match encrypt_result {
             Ok(metadata) => {
                 let encrypted_size = metadata.encrypted_size;
@@ -935,7 +1023,6 @@ impl UploadManager {
                 // 6. 更新任务信息（mark_encrypt_completed 会同时将状态设置为 Uploading）
                 // 🔥 传递加密元数据，用于上传完成后保存到 encryption_snapshots 表
                 {
-                    let mut t = task.lock().await;
                     t.mark_encrypt_completed(
                         encrypted_path.clone(),
                         encrypted_size,
@@ -957,6 +1044,7 @@ impl UploadManager {
                             t.remote_path, encrypted_filename
                         );
                     }
+                    drop(t);
                 }
 
                 // 🔥 7. 持久化状态变更 (Encrypting -> Uploading) 和加密信息
@@ -1075,7 +1163,8 @@ impl UploadManager {
                 Ok(encrypted_path)
             }
             Err(e) => {
-                let error_msg = format!("文件加密失败: {}", e);
+                drop(t);
+                let error_msg = format!("文件加密失败: {:#}", e);
                 error!("{}", error_msg);
 
                 // 释放槽位
@@ -1115,9 +1204,7 @@ impl UploadManager {
                 }
 
                 // 清理可能已创建的临时文件
-                if encrypted_path.exists() {
-                    let _ = std::fs::remove_file(&encrypted_path);
-                }
+                let _ = std::fs::remove_file(&part_path);
 
                 Err(anyhow::anyhow!(error_msg))
             }
@@ -1897,8 +1984,14 @@ impl UploadManager {
         }
 
         // 🔥 不再传递 DashMap ref
-        self.start_task_internal(task_id, local_path, remote_path, total_size)
-            .await
+        let result = self
+            .start_task_internal(task_id, local_path, remote_path, total_size)
+            .await;
+        if result.is_err() {
+            // 获取服务器列表期间任务被删除：删除时还没有槽位可释放，需在这里归还
+            self.task_slot_pool.release_fixed_slot(task_id).await;
+        }
+        result
     }
 
     /// 内部方法：真正启动一个上传任务
@@ -2027,12 +2120,13 @@ impl UploadManager {
                     persistence_manager.as_ref(),
                     &encryption_config_store,
                     backup_notification_tx.as_ref(),
+                    &cancel_token,
                 )
                 .await
                 {
                     Ok(encrypted_path) => encrypted_path,
                     Err(e) => {
-                        error!("加密失败: {}", e);
+                        warn!("加密未完成: task_id={}, {}", task_id_string, e);
                         return;
                     }
                 }
@@ -2059,6 +2153,8 @@ impl UploadManager {
                         }
                         encrypted_size
                     }
+                    // 任务被删除时临时文件也会一并删除，不算失败
+                    Err(_) if cancel_token.is_cancelled() => return,
                     Err(e) => {
                         let error_msg = format!("获取加密文件大小失败: {}", e);
                         error!("{}", error_msg);
@@ -2146,6 +2242,10 @@ impl UploadManager {
             )
             .await
             {
+                _ if cancel_token.is_cancelled() => {
+                    info!("上传任务 {} 在准备阶段被取消", task_id_string);
+                    return;
+                }
                 Ok(lists) => lists,
                 Err(e) => {
                     let error_msg = format!("计算 block_list 失败: {}", e);
@@ -2428,12 +2528,16 @@ impl UploadManager {
         by_user: bool,
     ) -> Result<()> {
         // 🔥 先 clone 出 task / is_paused 的 Arc 再释放 DashMap ref，避免跨 await 持有 shard 锁
-        let (task_arc, is_paused) = {
+        let (task_arc, is_paused, cancel_token) = {
             let task_info = self
                 .tasks
                 .get(task_id)
                 .ok_or_else(|| anyhow::anyhow!("任务不存在: {}", task_id))?;
-            (task_info.task.clone(), task_info.is_paused.clone())
+            (
+                task_info.task.clone(),
+                task_info.is_paused.clone(),
+                task_info.cancel_token.clone(),
+            )
         };
 
         // 设置暂停标志（调度器模式使用）
@@ -2442,7 +2546,13 @@ impl UploadManager {
         let mut task = task_arc.lock().await;
 
         match task.status {
-            UploadTaskStatus::Uploading | UploadTaskStatus::CheckingRapid => {
+            UploadTaskStatus::Uploading
+            | UploadTaskStatus::CheckingRapid
+            | UploadTaskStatus::Encrypting => {
+                // 加密中暂停：停止本轮加密，继续时换新令牌重新加密（见 renew_cancel_token）
+                if task.status == UploadTaskStatus::Encrypting {
+                    cancel_token.cancel();
+                }
                 // 🔥 保存旧状态、槽位ID 用于发布 StatusChanged
                 let old_status = format!("{:?}", task.status).to_lowercase();
                 let is_backup = task.is_backup;
@@ -2576,6 +2686,26 @@ impl UploadManager {
         }
     }
 
+    /// 令牌已取消（加密中暂停）时换新的，让任务可以再次运行
+    fn renew_cancel_token(&self, task_id: &str) {
+        if let Some(mut info) = self.tasks.get_mut(task_id) {
+            if info.cancel_token.is_cancelled() {
+                info.cancel_token = CancellationToken::new();
+            }
+        }
+    }
+
+    /// 从任务表移除，并归还槽位
+    ///
+    /// 移除后再取消一次令牌并归还槽位：删除过程中任务可能恰好被「继续」，
+    /// 换了新令牌或刚分配到槽位。
+    async fn remove_task_and_release(&self, task_id: &str) {
+        if let Some((_, info)) = self.tasks.remove(task_id) {
+            info.cancel_token.cancel();
+        }
+        self.task_slot_pool.release_fixed_slot(task_id).await;
+    }
+
     /// 恢复上传任务（支持从 Paused 或 Failed 状态恢复）
     pub async fn resume_task(&self, task_id: &str) -> Result<()> {
         // 🔥 从 DashMap 提取数据后立即释放 shard 锁
@@ -2616,6 +2746,7 @@ impl UploadManager {
             }
 
             is_paused.store(false, Ordering::SeqCst);
+            self.renew_cancel_token(task_id);
         }
 
         // 🔥 DashMap ref 已释放，安全地执行 async 操作
@@ -2751,7 +2882,7 @@ impl UploadManager {
             queue.retain(|id| id != task_id);
         }
 
-        // 🔥 在移除任务之前获取 is_backup、slot_id 和活跃状态
+        // 🔥 在移除任务之前获取 is_backup 和活跃状态
         // 取真实 owner_uid
         // 🔥 先取消并克隆 task Arc，立即释放 DashMap guard，再 await 任务锁
         // （避免持 DashMap 分片 guard 跨 task.lock().await 形成锁序倒置/死锁）
@@ -2759,49 +2890,44 @@ impl UploadManager {
             task_info.cancel_token.cancel();
             task_info.task.clone()
         });
-        let (is_backup, slot_id, was_active, task_owner_uid_raw) =
-            if let Some(task_arc) = task_arc_opt {
-                let task = task_arc.lock().await;
-                let active = matches!(
-                    task.status,
-                    UploadTaskStatus::Pending
-                        | UploadTaskStatus::Uploading
-                        | UploadTaskStatus::Encrypting
-                        | UploadTaskStatus::CheckingRapid
-                );
-                (task.is_backup, task.slot_id, active, task.owner_uid.raw())
-            } else {
-                // 任务不存在内存中，尝试从历史读取
-                if let Some(pm_arc) = self
-                    .persistence_manager
-                    .lock()
-                    .await
-                    .as_ref()
-                    .map(|pm| pm.clone())
-                {
-                    let pm_guard = pm_arc.lock().await;
-                    if let Some(metadata) = pm_guard.get_history_task(task_id) {
-                        let owner_raw = metadata.owner_uid.unwrap_or_else(|| self.owner_uid.raw());
-                        (metadata.is_backup, None, false, owner_raw)
-                    } else {
-                        (false, None, false, self.owner_uid.raw())
-                    }
+        let mut encrypted_name = None;
+        let (is_backup, was_active, task_owner_uid_raw) = if let Some(task_arc) = task_arc_opt {
+            let task = task_arc.lock().await;
+            encrypted_name = encrypted_file_name(&task);
+            let active = matches!(
+                task.status,
+                UploadTaskStatus::Pending
+                    | UploadTaskStatus::Uploading
+                    | UploadTaskStatus::Encrypting
+                    | UploadTaskStatus::CheckingRapid
+            );
+            (task.is_backup, active, task.owner_uid.raw())
+        } else {
+            // 任务不存在内存中，尝试从历史读取
+            if let Some(pm_arc) = self
+                .persistence_manager
+                .lock()
+                .await
+                .as_ref()
+                .map(|pm| pm.clone())
+            {
+                let pm_guard = pm_arc.lock().await;
+                if let Some(metadata) = pm_guard.get_history_task(task_id) {
+                    let owner_raw = metadata.owner_uid.unwrap_or_else(|| self.owner_uid.raw());
+                    (metadata.is_backup, false, owner_raw)
                 } else {
-                    (false, None, false, self.owner_uid.raw())
+                    (false, false, self.owner_uid.raw())
                 }
-            };
-
-        // 🔥 释放槽位（在移除任务前）
-        if let Some(sid) = slot_id {
-            self.task_slot_pool.release_fixed_slot(task_id).await;
-            info!("上传任务 {} 删除，释放槽位 {}", task_id, sid);
-        }
+            } else {
+                (false, false, self.owner_uid.raw())
+            }
+        };
 
         // 从调度器移除
         self.scheduler.cancel_task(task_id).await;
 
-        // 移除任务
-        self.tasks.remove(task_id);
+        // 移除任务并释放槽位
+        self.remove_task_and_release(task_id).await;
 
         // 🔥 活跃计数 -1
         if was_active {
@@ -2810,6 +2936,8 @@ impl UploadManager {
 
         // 清理去重索引
         self.remove_dedup_entry(task_id);
+
+        remove_encrypted_temp_files(encrypted_name.as_slice());
 
         // 🔥 清理持久化文件
         if let Some(pm_arc) = self
@@ -2866,6 +2994,31 @@ impl UploadManager {
         self.try_start_waiting_tasks().await;
 
         Ok(())
+    }
+
+    /// 记录上传子任务所属的备份任务，返回加密文件名（未加密或任务不存在为 `None`）
+    ///
+    /// 重启恢复的子任务不带这两个 ID，续传前需补上，否则发不出加密进度等备份事件。
+    pub(crate) async fn bind_backup_task(
+        &self,
+        task_id: &str,
+        backup_task_id: &str,
+        backup_file_task_id: &str,
+    ) -> Option<String> {
+        let task_arc = self.tasks.get(task_id).map(|info| info.task.clone())?;
+        let mut task = task_arc.lock().await;
+        task.backup_task_id = Some(backup_task_id.to_string());
+        task.backup_file_task_id = Some(backup_file_task_id.to_string());
+        encrypted_file_name(&task)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_task_for_test(
+        &self,
+        task_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<UploadTask> {
+        let task_arc = self.tasks.get(task_id).unwrap().task.clone();
+        task_arc.lock_owned().await
     }
 
     /// 指定备份任务名下所有未成功的上传子任务 ID（含已失败的）
@@ -2958,12 +3111,12 @@ impl UploadManager {
             task_info.cancel_token.cancel();
             task_info.task.clone()
         });
-        let (is_backup, slot_id, was_active, task_owner_uid_raw) =
-            if let Some(task_arc) = task_arc_opt {
-                let task = task_arc.lock().await;
-                if let Some((parent, config)) = backup {
-                    if task.is_backup
-                        && task.encrypt_enabled
+        let encrypted_name;
+        let (is_backup, was_active, task_owner_uid_raw) = if let Some(task_arc) = task_arc_opt {
+            let task = task_arc.lock().await;
+            encrypted_name = encrypted_file_name(&task);
+            if let Some((parent, config)) = backup {
+                if task.is_backup
                         // 重启恢复的子任务没有 backup_task_id（见 restore_task），不能因此漏清映射；
                         // task_ids 本就取自该父任务的 pending 集合，为空时可直接信任
                         && task.backup_task_id.as_deref().is_none_or(|id| id == parent)
@@ -2972,38 +3125,28 @@ impl UploadManager {
                             task.status,
                             UploadTaskStatus::Completed | UploadTaskStatus::RapidUploadSuccess
                         )
-                    {
-                        if let Some(name) = Path::new(&task.remote_path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                        {
-                            encrypted_names.push(name.to_owned());
-                        }
-                    }
+                {
+                    encrypted_names.extend(encrypted_name.clone());
                 }
-                let active = matches!(
-                    task.status,
-                    UploadTaskStatus::Pending
-                        | UploadTaskStatus::Uploading
-                        | UploadTaskStatus::Encrypting
-                        | UploadTaskStatus::CheckingRapid
-                );
-                (task.is_backup, task.slot_id, active, task.owner_uid.raw())
-            } else {
-                warn!("删除上传任务失败: 任务不存在: {}", task_id);
-                return Err(anyhow::anyhow!("任务不存在: {}", task_id));
-            };
-
-        // 释放槽位
-        if slot_id.is_some() {
-            self.task_slot_pool.release_fixed_slot(task_id).await;
-        }
+            }
+            let active = matches!(
+                task.status,
+                UploadTaskStatus::Pending
+                    | UploadTaskStatus::Uploading
+                    | UploadTaskStatus::Encrypting
+                    | UploadTaskStatus::CheckingRapid
+            );
+            (task.is_backup, active, task.owner_uid.raw())
+        } else {
+            warn!("删除上传任务失败: 任务不存在: {}", task_id);
+            return Err(anyhow::anyhow!("任务不存在: {}", task_id));
+        };
 
         // 从调度器移除
         self.scheduler.cancel_task(task_id).await;
 
-        // 移除任务
-        self.tasks.remove(task_id);
+        // 移除任务并释放槽位
+        self.remove_task_and_release(task_id).await;
 
         if was_active {
             self.dec_active();
@@ -3011,6 +3154,8 @@ impl UploadManager {
 
         // 清理去重索引
         self.remove_dedup_entry(task_id);
+
+        remove_encrypted_temp_files(encrypted_name.as_slice());
 
         // 清理持久化文件
         if let Some(pm_arc) = self
@@ -3615,6 +3760,7 @@ impl UploadManager {
     pub async fn clear_failed(&self) -> usize {
         let mut removed = 0;
         let mut to_remove = Vec::new();
+        let mut encrypted_names = Vec::new();
 
         // 🔥 先收集 (key, task Arc) 快照再释放 DashMap 迭代 guard，避免跨 await 持 shard 锁
         let entries: Vec<_> = self
@@ -3625,9 +3771,11 @@ impl UploadManager {
         for (task_id, task_arc) in entries {
             let task = task_arc.lock().await;
             if !task.is_backup && matches!(task.status, UploadTaskStatus::Failed) {
+                encrypted_names.extend(encrypted_file_name(&task));
                 to_remove.push(task_id);
             }
         }
+        remove_encrypted_temp_files(&encrypted_names);
 
         for task_id in to_remove {
             self.remove_dedup_entry(&task_id);
@@ -3958,6 +4106,7 @@ impl UploadManager {
     /// 清除指定账号下失败的上传任务
     pub async fn clear_failed_for_uid(&self, uid: crate::auth::Uid) -> usize {
         let mut to_remove = Vec::new();
+        let mut encrypted_names = Vec::new();
 
         // 🔥 先收集 (key, task Arc) 快照再释放 DashMap 迭代 guard，避免跨 await 持 shard 锁
         let entries: Vec<_> = self
@@ -3971,9 +4120,11 @@ impl UploadManager {
                 && !task.is_backup
                 && matches!(task.status, UploadTaskStatus::Failed)
             {
+                encrypted_names.extend(encrypted_file_name(&task));
                 to_remove.push(task_id);
             }
         }
+        remove_encrypted_temp_files(&encrypted_names);
 
         let mut removed = 0;
         for task_id in to_remove {
@@ -4283,9 +4434,8 @@ impl UploadManager {
         // 1. 暂停任务（直接操作，不调用 pause_task 避免循环调用 try_start_waiting_tasks）
         // 🔥 先在 guard 内置位 is_paused/cancel 并克隆 task Arc，释放 DashMap guard 后再
         // await 任务锁，避免持分片 guard 跨 task.lock().await 形成锁序倒置/死锁。
-        let task_arc = self.tasks.get(task_id).map(|task_info| {
-            task_info.is_paused.store(true, Ordering::SeqCst);
-            task_info.cancel_token.cancel(); // 取消正在进行的上传
+        let task_arc = self.tasks.get_mut(task_id).map(|mut task_info| {
+            task_info.abort_run(); // 取消正在进行的上传
             task_info.task.clone()
         });
         if let Some(task_arc) = task_arc {
@@ -4293,7 +4443,10 @@ impl UploadManager {
             let old_status = format!("{:?}", task.status).to_lowercase();
             // 取真实 owner_uid
             let task_owner_uid_raw = task.owner_uid.raw();
-            if task.status == UploadTaskStatus::Uploading {
+            if matches!(
+                task.status,
+                UploadTaskStatus::Uploading | UploadTaskStatus::Encrypting
+            ) {
                 task.mark_paused();
                 // 清除槽位ID（槽位已被抢占方占用）
                 task.slot_id = None;
@@ -5085,14 +5238,16 @@ impl UploadManager {
                                 // 1. 暂停被抢占的任务
                                 // 🔥 在 DashMap guard 内只做同步操作（store/cancel）并 clone 出任务 Arc，
                                 //    放开 guard 后再 task.lock().await，避免持分片锁跨 await 死锁
-                                let preempted_arc = tasks.get(&preempted_id).map(|e| {
-                                    e.is_paused.store(true, Ordering::SeqCst);
-                                    e.cancel_token.cancel();
+                                let preempted_arc = tasks.get_mut(&preempted_id).map(|mut e| {
+                                    e.abort_run();
                                     e.task.clone()
                                 });
                                 if let Some(preempted_arc) = preempted_arc {
                                     let mut preempted_task = preempted_arc.lock().await;
-                                    if preempted_task.status == UploadTaskStatus::Uploading {
+                                    if matches!(
+                                        preempted_task.status,
+                                        UploadTaskStatus::Uploading | UploadTaskStatus::Encrypting
+                                    ) {
                                         preempted_task.mark_paused();
                                         preempted_task.slot_id = None;
                                         info!(
@@ -5258,6 +5413,7 @@ impl UploadManager {
                                         pm_clone.as_ref(),
                                         &encryption_config_store_clone,
                                         backup_notification_tx_clone.as_ref(),
+                                        &cancel_token,
                                     )
                                     .await
                                     {
@@ -5266,6 +5422,7 @@ impl UploadManager {
                                             let encrypted_size =
                                                 match tokio::fs::metadata(&encrypted_path).await {
                                                     Ok(m) => m.len(),
+                                                    Err(_) if cancel_token.is_cancelled() => return,
                                                     Err(e) => {
                                                         let error_msg = format!(
                                                             "后台监控：获取加密文件大小失败: {}",
@@ -5294,7 +5451,10 @@ impl UploadManager {
                                         }
                                         Err(e) => {
                                             // execute_encryption 内部已处理失败通知和槽位释放
-                                            error!("后台监控：加密失败: {}", e);
+                                            warn!(
+                                                "后台监控：加密未完成: task_id={}, {}",
+                                                task_id_clone, e
+                                            );
                                             return;
                                         }
                                     }
@@ -5315,6 +5475,13 @@ impl UploadManager {
                                     )
                                     .await
                                     {
+                                        _ if cancel_token.is_cancelled() => {
+                                            info!(
+                                                "后台监控：上传任务 {} 在准备阶段被取消",
+                                                task_id_clone
+                                            );
+                                            return;
+                                        }
                                         Ok(lists) => lists,
                                         Err(e) => {
                                             let error_msg = format!("计算 block_list 失败: {}", e);
@@ -5614,7 +5781,8 @@ impl UploadManager {
     /// # 注意
     /// - upload_id 可能已过期，启动任务时会重新 precreate
     /// - 已完成的分片会在分片管理器中标记为完成
-    pub async fn restore_task(&self, recovery_info: UploadRecoveryInfo) -> Result<String> {
+    /// - 加密任务不续传旧分片，从头上传（见函数内说明）
+    pub async fn restore_task(&self, mut recovery_info: UploadRecoveryInfo) -> Result<String> {
         let task_id = recovery_info.task_id.clone();
 
         // 检查任务是否已存在
@@ -5625,6 +5793,14 @@ impl UploadManager {
         // 验证源文件存在
         if !recovery_info.source_path.exists() {
             anyhow::bail!("源文件不存在: {:?}", recovery_info.source_path);
+        }
+
+        // 重启后会用新的随机数重新加密，密文与已上传的分片不再是同一份：
+        // 混用会合并失败，跳过秒传时（合并采用服务端 MD5）甚至会合成无法解密的文件
+        if recovery_info.encrypt_enabled {
+            recovery_info.upload_id = None;
+            recovery_info.completed_chunks.clear();
+            recovery_info.chunk_md5s.fill(None);
         }
 
         // 🔥 多账号 owner_uid 优先级 = recovery_info.owner_uid > self.owner_uid
@@ -5739,7 +5915,13 @@ impl UploadManager {
             .as_ref()
             .map(|pm| pm.clone())
         {
-            if let Err(e) = pm_arc.lock().await.restore_task_state(
+            let pm = pm_arc.lock().await;
+            if recovery_info.encrypt_enabled {
+                if let Err(e) = crate::persistence::wal::delete_wal_file(pm.wal_dir(), &task_id) {
+                    warn!("清理加密任务的旧分片记录失败: task_id={}, {}", task_id, e);
+                }
+            }
+            if let Err(e) = pm.restore_task_state(
                 &task_id,
                 crate::persistence::TaskType::Upload,
                 recovery_info.total_chunks,
@@ -6208,6 +6390,219 @@ mod tests {
         // 初始状态：所有槽位都可用
         assert!(max_slots > 0, "最大槽位数应该大于0");
         assert_eq!(available_slots, max_slots, "初始状态所有槽位都应该可用");
+    }
+
+    fn recovery_info(path: &Path, encrypt_enabled: bool) -> UploadRecoveryInfo {
+        let mut completed_chunks = bit_set::BitSet::new();
+        completed_chunks.insert(0);
+        UploadRecoveryInfo {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            owner_uid: Some(0),
+            source_path: path.to_path_buf(),
+            target_path: "/test/uuid.dat".to_string(),
+            file_size: 14,
+            chunk_size: 7,
+            total_chunks: 2,
+            completed_chunks,
+            chunk_md5s: vec![Some("md5".to_string()), None],
+            upload_id: Some("old-upload-id".to_string()),
+            created_at: 0,
+            is_backup: true,
+            backup_config_id: Some("cfg".to_string()),
+            encrypt_enabled,
+            encryption_key_version: Some(1),
+            original_remote_path: None,
+        }
+    }
+
+    /// 加密任务重启后密文会变，旧分片不能续传；未加密任务照常续传
+    #[tokio::test]
+    async fn test_restore_encrypted_task_discards_old_chunks() {
+        let file = NamedTempFile::new().unwrap();
+        let manager = create_test_manager();
+        for encrypted in [true, false] {
+            let id = manager
+                .restore_task(recovery_info(file.path(), encrypted))
+                .await
+                .unwrap();
+            let info = manager.tasks.get(&id).unwrap().clone();
+            let chunks = info.restored_completed_chunks.unwrap();
+            assert_eq!(info.restored_upload_id.is_none(), encrypted);
+            assert_eq!(chunks.completed_chunks.is_empty(), encrypted);
+            assert_eq!(chunks.chunk_md5s.iter().all(Option::is_none), encrypted);
+            assert_eq!(info.task.lock().await.completed_chunks == 0, encrypted);
+        }
+    }
+
+    #[test]
+    fn test_remove_encrypted_temp_files() {
+        let dir = TempDir::new().unwrap();
+        let files = ["a.dat", "a.dat.x1.part", "b.dat", "b.dat.x2.part", "aa.dat"];
+        for name in files {
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        remove_encrypted_temp_files_in(dir.path(), &["a.dat".to_string()]);
+        let mut left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["aa.dat", "b.dat", "b.dat.x2.part"]);
+    }
+
+    /// 加密途中暂停要真正停下来且可以继续；删除任务时清掉临时文件
+    #[tokio::test]
+    async fn test_pause_and_delete_during_encryption() {
+        let config_dir = TempDir::new().unwrap();
+        let store = Arc::new(EncryptionConfigStore::new(config_dir.path()));
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&vec![1u8; 17 * 1024 * 1024]).unwrap();
+
+        let manager = Arc::new(create_test_manager());
+        let id = manager
+            .create_backup_task(
+                file.path().to_path_buf(),
+                "/test/big.bin".to_string(),
+                "cfg".to_string(),
+                true,
+                None,
+                None,
+                None,
+                crate::auth::Uid::new(0),
+            )
+            .await
+            .unwrap();
+        let name = manager
+            .bind_backup_task(&id, "parent", "file")
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.unfinished_task_ids_of_backup("parent").await,
+            [id.clone()]
+        );
+        let temp_files = || -> Vec<String> {
+            fs::read_dir(ENCRYPT_TEMP_DIR)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|f| f.starts_with(&name))
+                .collect()
+        };
+        let encrypt = || {
+            let info = manager.tasks.get(&id).unwrap().clone();
+            let (id, path) = (id.clone(), file.path().to_path_buf());
+            let (pool, store) = (manager.task_slot_pool.clone(), store.clone());
+            tokio::spawn(async move {
+                UploadManager::execute_encryption(
+                    &info.task,
+                    &id,
+                    &path,
+                    17 * 1024 * 1024,
+                    true,
+                    None,
+                    &pool,
+                    None,
+                    &store,
+                    None,
+                    &info.cancel_token,
+                )
+                .await
+            })
+        };
+        let status = || async { manager.get_task(&id).await.unwrap().status };
+        let wait_encrypting = || async {
+            while status().await != UploadTaskStatus::Encrypting {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+
+        let first = encrypt();
+        wait_encrypting().await;
+        manager.pause_task(&id, true).await.unwrap();
+        assert_eq!(status().await, UploadTaskStatus::Paused);
+        let info = manager.tasks.get(&id).unwrap().clone();
+        assert!(info.is_paused.load(Ordering::SeqCst));
+        assert!(info.cancel_token.is_cancelled());
+
+        // 旧的一轮还没退出就继续，两轮互不影响
+        let task = manager.tasks.get(&id).unwrap().task.clone();
+        task.lock().await.status = UploadTaskStatus::Pending;
+        manager.renew_cancel_token(&id);
+        let second = encrypt();
+        assert!(first.await.unwrap().is_err());
+        assert!(second.await.unwrap().is_ok());
+        assert_eq!(status().await, UploadTaskStatus::Uploading);
+        assert_eq!(temp_files(), [name.clone()]);
+
+        // 临时文件丢失后重新加密，途中删除任务
+        remove_encrypted_temp_files(std::slice::from_ref(&name));
+        task.lock().await.status = UploadTaskStatus::Pending;
+        let third = encrypt();
+        wait_encrypting().await;
+        manager.delete_task(&id).await.unwrap();
+        assert!(third.await.unwrap().is_err());
+        assert!(temp_files().is_empty());
+    }
+
+    /// 删除途中任务恰好被「继续」：刚分配的槽位要归还，新换的令牌也要取消
+    #[tokio::test]
+    async fn test_delete_releases_slot_and_token_of_concurrent_resume() {
+        let file = NamedTempFile::new().unwrap();
+        let manager = create_test_manager();
+        let id = manager
+            .restore_task(recovery_info(file.path(), true))
+            .await
+            .unwrap();
+        let task = manager.tasks.get(&id).unwrap().task.clone();
+        let old_token = manager.tasks.get(&id).unwrap().cancel_token.clone();
+
+        // 删除先取消旧令牌，再等任务锁；此时任务换了新令牌并占用槽位（尚未写回 slot_id）
+        let guard = task.lock().await;
+        let resume = async {
+            old_token.cancelled().await;
+            manager.renew_cancel_token(&id);
+            let token = manager.tasks.get(&id).unwrap().cancel_token.clone();
+            assert!(!token.is_cancelled());
+            manager
+                .task_slot_pool
+                .allocate_backup_slot(&id)
+                .await
+                .unwrap();
+            drop(guard);
+            token
+        };
+        let (deleted, token) = tokio::join!(manager.delete_task(&id), resume);
+        deleted.unwrap();
+        assert!(token.is_cancelled());
+        assert_eq!(manager.task_slot_pool.used_slots().await, 0);
+    }
+
+    /// 被抢占的备份任务重新排队后要能再次运行，不能带着已取消的令牌
+    #[tokio::test]
+    async fn test_preempted_backup_can_run_again() {
+        let file = NamedTempFile::new().unwrap();
+        let manager = create_test_manager();
+        for status in [UploadTaskStatus::Uploading, UploadTaskStatus::Encrypting] {
+            let id = manager
+                .restore_task(recovery_info(file.path(), true))
+                .await
+                .unwrap();
+            let old = manager.tasks.get(&id).unwrap().clone();
+            {
+                let mut task = old.task.lock().await;
+                task.status = status;
+                task.slot_id = Some(0);
+            }
+            manager.handle_preempted_backup_task(&id).await;
+
+            assert!(old.cancel_token.is_cancelled());
+            assert!(old.is_paused.load(Ordering::SeqCst));
+            let new = manager.tasks.get(&id).unwrap().clone();
+            assert!(!new.cancel_token.is_cancelled());
+            assert!(!new.is_paused.load(Ordering::SeqCst));
+            let task = new.task.lock().await;
+            assert_eq!(task.status, UploadTaskStatus::Pending);
+            assert_eq!(task.slot_id, None);
+        }
     }
 
     /// 取消备份时收集待清理的加密文件名；`restored` 模拟重启后由 restore_task 恢复的子任务
