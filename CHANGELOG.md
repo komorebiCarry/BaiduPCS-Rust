@@ -2,7 +2,29 @@
 
 本文档记录了 BaiduPCS-Rust 的所有版本更新历史。
 
-## v2.5.0 (当前版本)
+## v2.5.1 (当前版本)
+
+本版本是**维护版本**，在 `v2.5.0` 基础上把**自动备份任务搬进上传管理页**（可看进度、暂停 / 恢复 / 取消，普通上传与自动备份互不干扰，感谢 @cloudiful PR #205），文件列表新增**子目录与地址栏同步**与**底部状态栏**；并修自动备份结束后活跃数不归零、已传字节数翻倍、加密失败卡在「传输中」，以及重启后加密上传失败、加密中暂停 / 删除不生效等旧问题。
+
+**新功能：**
+- ✨ **上传管理·显示并控制自动备份任务**（感谢 @cloudiful PR #205；issue #145）：上传页顶部统计改为「普通上传进行中 N」，下方以卡片列出所有未结束的自动备份（排队中 / 准备中 / 上传中 / 已暂停）：配置名、所属账号徽标、创建时间、状态标签、进度条与已传 / 总字节、已完成 / 跳过 / 失败计数，每张卡片可暂停 / 恢复 / 取消；跟随账号筛选，订阅 WebSocket `backup:*` 事件实时更新（进度事件直接覆盖当前行），断线或加载失败时自适应轮询兜底（5–30 秒）并可手动重试。批量操作菜单标明「仅限普通上传」，暂停 / 恢复 / 清除已完成 / 清除失败（含历史库里的失败上传记录，SQL 加 `is_backup = 0` 限定）都不再触碰自动备份上传任务；页头与账号过滤计数只算普通上传与备份卡片。后端新增 `GET /api/v1/autobackup/tasks/active`，直接返回跨配置未结束的备份任务（`lightweight_clone_task` 轻量字段，不含 `pending_files` 等大字段，`owner_uid` 缺省时由所属配置补齐），上传页不再按配置翻页拉取备份历史
+- ✨ **上传管理·取消本次备份**：备份任务详情弹窗新增「取消任务」，与自动备份页主卡片的取消共用同一套确认流程（确认框写明配置名、创建时间与「不会影响其他任务或后续自动备份」，确认后再复查任务仍活跃，处理中按钮禁用）。取消只影响本次备份：立即把任务与未结束的文件置为已取消（`BackupFileStatus::Cancelled`）并落库，清空待完成集合后从内存移除再推状态事件；删除名下全部未成功的上传子任务（待完成、本次运行中失败、重启前失败的），按内存与落库的加密文件名清理本次的加密映射（`config_id` + 非目录 + `status` 为 `pending` / `uploading` / `failed` + 文件名 IN，分批 500）与临时密文（`<name>.dat` 与 `<name>.*.part`），同配置下其他备份任务的上传与映射不受影响；取消期间才创建出来的上传子任务会被回收，续传中因取消而启动失败的文件记为已取消而不是失败。前端文件状态新增「已取消」，旧数据里已取消任务下未结束的文件也按已取消展示；详情弹窗刷新后保持当前选中的任务、过期响应不再覆盖新结果，宽度改为 `min(600px, 96vw)`；自动备份页取消 / 暂停 / 恢复后只刷新顶部统计（300ms 合并），不再整页重载，切换账号时关闭详情并作废在途请求
+- ✨ **文件列表·子目录与地址栏同步**：网盘管理与本地文件页面把当前目录写入地址栏 `?path=`（根目录不带 query）：用户主动进入子目录用 `push`，初始化 / 回退 / 切账号 / 刷新用 `replace`；支持浏览器前进 / 后退、刷新与直达链接，地址栏指向的目录不存在或不可用时逐级回退到最近存在的上级目录并提示，`highlight` 定位参数在目录加载成功后从地址栏去掉。本地文件列表路径支持相对下载目录的写法，`..` 在 join 前拒绝；目录不存在 / 不是目录 / 越界等统一返回 404，供前端回退到上级目录
+- ✨ **文件列表·底部状态栏**：网盘与本地文件列表底部显示目录统计（文件夹数、文件数、总大小）与已选统计（已选文件大小合计，不含文件夹，混合选择时注明）；网盘列表按已加载条目统计，未加载完显示「已加载」，搜索时显示结果条数；本地文件由后端对整个目录统计（`ListResponse` 新增 `folderCount` / `fileCount` / `totalSize`，不受分页影响）并返回下载根目录 `rootPath`；移动端使用精简文案，勾选时让位给批量操作栏并在栏内显示已选文件大小
+
+**问题修复：**
+- 🐛 **自动备份·结束后活跃数不归零、已传字节数翻倍、加密失败卡在「传输中」**：旧版多条结束路径（无文件可备份 / 下载、同步没有传输任务、执行报错、上传 / 下载管理器未设置等）只改内存状态、不落库也不从内存移除，顶部「N 个任务进行中」一直不归零、配置也被当成仍有活跃任务而跳过后续触发；已传字节数在完成通知里又加了一次文件大小，与进度重算叠加导致翻倍；加密失败只发普通上传事件、不归还槽位与活跃计数，备份任务一直停在「传输中」。现统一走 `settle_task` / `settle_task_static`：写库成功后从内存移除再推状态与完成 / 失败事件，已传字节统一按「已完成取文件大小、其余取实际已传」重算（完成时同时回填文件的 `transferred_bytes`），加密失败与其他失败路径统一收口到 `handle_upload_failure`（通知备份任务失败、归还槽位并回滚活跃计数）；执行报错时先把重启预登记但未启动的文件记为失败、等在跑的上传 / 下载结束后再结算，传输错误写入任务错误信息；账号未就绪的配置保持排队并在登录后自动继续，重启恢复的空任务会被修正
+- 🐛 **上传·重启后加密上传失败、加密中暂停 / 删除不生效**：重启恢复的加密任务保留了旧 `upload_id` 与已完成分片，但重启后重新加密的密文不同，续传必然对不上；旧版加密中暂停不生效（只处理 `Uploading` / `CheckingRapid`），删除任务也不中断加密、临时密文残留。现加密任务恢复时丢弃旧分片记录与 WAL 从头上传（未加密任务照常续传）；加密改为可取消（`CancellableReader` / `encrypt_file_with_progress_cancellable`），加密中暂停会中断本轮加密、继续时换新令牌重新加密，删除任务清掉 `<name>.dat` 与 `<name>.*.part`；删除与「继续」并发时统一移除任务、取消令牌并归还槽位，`start_task` 失败也归还槽位
+
+**工程：**
+- 🔧 新增 `GET /api/v1/autobackup/tasks/active` 与 `AutoBackupManager::list_active_tasks`（轻量字段、`owner_uid` 由配置补齐）；自动备份持久化新增 `cancel_unfinished_file_tasks` / `load_unfinished_upload_ids` / `load_unfinished_encrypted_names` / `save_file_tasks_batch`
+- 🔧 自动备份结算与传输收口到 `settle_task` / `settle_task_static` / `finalize_backup_task_if_no_pending` / `merge_processed_files` / `sum_transferred_bytes` / `record_transfer_error` / `current_task_status` / `discard_late_upload`；重启续传收口到 `resume_restored_files`，账号未就绪的配置由 `defer_until_account_ready` / `resume_waiting_configs` / `trigger_configs` 接续
+- 🔧 上传器失败收口到 `handle_upload_failure`，新增 `remove_task_and_release` / `renew_cancel_token` / `remove_encrypted_temp_files` / `bind_backup_task` / `unfinished_task_ids_of_backup`；`delete_snapshots_by_encrypted_names` 改为按配置 + 文件名限定并分批删除；`encrypt_file_with_progress_cancellable` 支持取消
+- 🔧 前端新增 `composables/useBackupUploads.ts`、`components/BackupUploadList.vue`、`components/FileStatusBar.vue`、`composables/useDirQuery.ts`、`utils/fileStats.ts` 与对应单测（含 `dirUrlSync.test.ts`）；本地文件接口 `listLocalFiles` 返回 `LocalFileListData` 并新增 `isLocalDirNotFoundError`
+
+---
+
+## v2.5.0
 
 本版本是**功能版本**，在 `v2.4.2` 基础上新增**在线预览 / 在线播放**（网盘文件与下载目录本地文件，音视频 / 图片 / PDF / 文本；加密文件按块随机定位解密，可选边下边解）与**重启后自动继续未完成任务**（默认关闭）；文件列表换上彩色文件类型图标，下载 / 上传列表补上文件夹剩余时间与完成时间。同时修加密 short read 导致的块不规整与解密静默截断、CDN 链接刷新检测对多任务失效、扫码登录确认无反应、Cookie 登录预热误判、登出死锁等旧问题。
 
