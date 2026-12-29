@@ -575,6 +575,7 @@ impl UploadManager {
     /// * `persistence_manager` - 持久化管理器（用于更新错误信息）
     /// * `encryption_config_store` - 加密配置存储（用于读取密钥）
     /// * `cancel_token` - 本轮运行的取消令牌，取消后停止加密并删除半成品
+    /// * `active_count` - 活跃任务计数（加密失败时回滚）
     ///
     /// # 返回
     /// 加密后的临时文件路径；加密失败或中途被暂停/取消则返回错误
@@ -592,6 +593,7 @@ impl UploadManager {
             &tokio::sync::mpsc::UnboundedSender<BackupTransferNotification>,
         >,
         cancel_token: &CancellationToken,
+        active_count: &Arc<AtomicUsize>,
     ) -> Result<PathBuf> {
         use crate::autobackup::config::EncryptionAlgorithm;
         use crate::encryption::service::EncryptionService;
@@ -772,24 +774,18 @@ impl UploadManager {
         if let Err(e) = std::fs::create_dir_all(&temp_dir) {
             let error_msg = format!("创建临时目录失败: {}", e);
             error!("{}", error_msg);
-            {
-                let mut t = task.lock().await;
-                t.mark_failed(error_msg.clone());
-            }
-            task_slot_pool.release_fixed_slot(task_id).await;
-            if let Some(ws) = ws_manager {
-                ws.send_if_subscribed(
-                    TaskEvent::Upload(UploadEvent::Failed {
-                        task_id: task_id.to_string(),
-                        error: error_msg,
-                        is_backup: false,
-
-                        owner_uid: Some(owner_uid_raw),
-                    }),
-                    None,
-                );
-            }
-            return Err(anyhow::anyhow!("创建临时目录失败"));
+            Self::handle_upload_failure(
+                task_id,
+                task,
+                error_msg.clone(),
+                task_slot_pool,
+                ws_manager,
+                persistence_manager,
+                backup_notification_tx,
+                active_count,
+            )
+            .await;
+            return Err(anyhow::anyhow!(error_msg));
         }
 
         // 🔥 从 task.remote_path 提取已有的加密文件名（在 create_task/create_backup_task 时已生成）
@@ -998,7 +994,7 @@ impl UploadManager {
             )
         })
         .await
-        .map_err(|e| anyhow::anyhow!("加密任务执行失败: {}", e))?;
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("加密任务执行失败: {}", e)));
 
         // 🔥 等待进度监听任务结束（加密完成后 channel 会关闭）
         let _ = progress_handle.await;
@@ -1167,41 +1163,18 @@ impl UploadManager {
                 let error_msg = format!("文件加密失败: {:#}", e);
                 error!("{}", error_msg);
 
-                // 释放槽位
-                task_slot_pool.release_fixed_slot(task_id).await;
-
-                // 更新任务状态为失败
-                {
-                    let mut t = task.lock().await;
-                    t.mark_failed(error_msg.clone());
-                }
-
-                // 发送失败事件
-                if !is_backup {
-                    if let Some(ws) = ws_manager {
-                        ws.send_if_subscribed(
-                            TaskEvent::Upload(UploadEvent::Failed {
-                                task_id: task_id.to_string(),
-                                error: error_msg.clone(),
-                                is_backup: false,
-
-                                owner_uid: Some(owner_uid_raw),
-                            }),
-                            None,
-                        );
-                    }
-                }
-
-                // 更新持久化错误信息
-                if let Some(pm) = persistence_manager {
-                    if let Err(e) = pm
-                        .lock()
-                        .await
-                        .update_task_error(task_id, error_msg.clone())
-                    {
-                        warn!("更新上传任务错误信息失败: {}", e);
-                    }
-                }
+                // 备份任务也在这里收到失败通知，否则会一直停在「传输中」
+                Self::handle_upload_failure(
+                    task_id,
+                    task,
+                    error_msg.clone(),
+                    task_slot_pool,
+                    ws_manager,
+                    persistence_manager,
+                    backup_notification_tx,
+                    active_count,
+                )
+                .await;
 
                 // 清理可能已创建的临时文件
                 let _ = std::fs::remove_file(&part_path);
@@ -2121,6 +2094,7 @@ impl UploadManager {
                     &encryption_config_store,
                     backup_notification_tx.as_ref(),
                     &cancel_token,
+                    &active_count,
                 )
                 .await
                 {
@@ -5414,6 +5388,7 @@ impl UploadManager {
                                         &encryption_config_store_clone,
                                         backup_notification_tx_clone.as_ref(),
                                         &cancel_token,
+                                        &active_count_clone,
                                     )
                                     .await
                                     {
@@ -6491,6 +6466,7 @@ mod tests {
             let info = manager.tasks.get(&id).unwrap().clone();
             let (id, path) = (id.clone(), file.path().to_path_buf());
             let (pool, store) = (manager.task_slot_pool.clone(), store.clone());
+            let active_count = manager.active_count.clone();
             tokio::spawn(async move {
                 UploadManager::execute_encryption(
                     &info.task,
@@ -6504,6 +6480,7 @@ mod tests {
                     &store,
                     None,
                     &info.cancel_token,
+                    &active_count,
                 )
                 .await
             })
@@ -6541,6 +6518,67 @@ mod tests {
         manager.delete_task(&id).await.unwrap();
         assert!(third.await.unwrap().is_err());
         assert!(temp_files().is_empty());
+    }
+
+    /// 备份文件加密失败要通知备份任务，并归还槽位和活跃计数
+    #[tokio::test]
+    async fn test_encryption_failure_notifies_backup() {
+        let config_dir = TempDir::new().unwrap();
+        let store = Arc::new(EncryptionConfigStore::new(config_dir.path()));
+        let file = NamedTempFile::new().unwrap();
+        let manager = create_test_manager();
+        let id = manager
+            .restore_task(recovery_info(file.path(), true))
+            .await
+            .unwrap();
+        let info = manager.tasks.get(&id).unwrap().clone();
+        let slot = manager
+            .task_slot_pool
+            .allocate_backup_slot(&id)
+            .await
+            .unwrap();
+        {
+            let mut task = info.task.lock().await;
+            task.status = UploadTaskStatus::Pending;
+            task.slot_id = Some(slot);
+        }
+        manager.inc_active();
+        let active = manager.active_count.load(Ordering::SeqCst);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let result = UploadManager::execute_encryption(
+            &info.task,
+            &id,
+            &config_dir.path().join("missing"),
+            14,
+            true,
+            None,
+            &manager.task_slot_pool,
+            None,
+            &store,
+            Some(&tx),
+            &info.cancel_token,
+            &manager.active_count,
+        )
+        .await;
+
+        assert!(result.is_err());
+        match rx.try_recv().unwrap() {
+            BackupTransferNotification::Failed {
+                task_id,
+                error_message,
+                ..
+            } => {
+                assert_eq!(task_id, id);
+                assert!(error_message.contains("加密失败"), "{error_message}");
+            }
+            other => panic!("应为失败通知: {other:?}"),
+        }
+        let task = info.task.lock().await;
+        assert_eq!(task.status, UploadTaskStatus::Failed);
+        assert_eq!(task.slot_id, None);
+        assert_eq!(manager.task_slot_pool.used_slots().await, 0);
+        assert_eq!(manager.active_count.load(Ordering::SeqCst), active - 1);
     }
 
     /// 删除途中任务恰好被「继续」：刚分配的槽位要归还，新换的令牌也要取消
